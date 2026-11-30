@@ -7,6 +7,24 @@ import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
+function commandArg(value, placeholder) {
+    const text = String(value || '').trim();
+    if (!text)
+        return `<${placeholder}>`;
+    return `'${text.replace(/'/g, "'\\''")}'`;
+}
+
+function commandButton(preview, onClick) {
+    const button = new Gtk.Button({child: new Gtk.Image({
+        icon_name: 'edit-copy-symbolic', pixel_size: 16,
+    })});
+    button.add_css_class('flat');
+    button.set_tooltip_text(preview());
+    button.update_property([Gtk.AccessibleProperty.LABEL], ['Copy rclone command']);
+    button.connect('clicked', onClick);
+    return button;
+}
+
 export default class RclonePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         this._window = window;
@@ -66,6 +84,18 @@ export default class RclonePreferences extends ExtensionPreferences {
 
     _notice(text) {
         this._window.add_toast(new Adw.Toast({title: text}));
+    }
+
+    _copyCommand(button) {
+        try {
+            const clipboard = Gdk.Display.get_default()?.get_clipboard();
+            if (!clipboard)
+                throw new Error('Clipboard is unavailable');
+            clipboard.set(button.get_tooltip_text() || '');
+            this._notice('Command copied to clipboard');
+        } catch (error) {
+            this._notice(`Could not copy command: ${error.message}`);
+        }
     }
 
     _perform(action, ...args) {
@@ -405,7 +435,34 @@ export default class RclonePreferences extends ExtensionPreferences {
                 minFree.text = '10G';
             }),
         ]));
+        const commandInfo = commandButton(() => '', () => this._copyCommand(commandInfo));
+        const updateMountCommand = () => {
+            const args = ['rclone', 'mount', commandArg(remote.text, 'remote:path'),
+                commandArg(path.text, 'mountpoint'), '--transfers', '8', '--checkers', '16',
+                '--vfs-cache-mode', mode.selected === 1 ? 'full' : 'writes'];
+            if (!legacy || cacheChanged) {
+                if (noLimit.selected !== 0 && maxSize.text.trim())
+                    args.push('--vfs-cache-max-size', maxSize.text.trim());
+                if (maxAge.text.trim())
+                    args.push('--vfs-cache-max-age', maxAge.text.trim());
+                if (minFree.text.trim() && minFree.text.trim() !== 'off')
+                    args.push('--vfs-cache-min-free-space', minFree.text.trim());
+            }
+            if (mount?.cacheDir)
+                args.push('--cache-dir', commandArg(mount.cacheDir, 'managed cache directory'));
+            else if (!mount)
+                args.push('--cache-dir', '<managed cache directory>');
+            args.push('--rc', '--rc-addr', '127.0.0.1:<allocated port>');
+            commandInfo.set_tooltip_text(args.join(' '));
+        };
+        for (const entry of [remote, path, maxSize, maxAge, minFree])
+            entry.connect('notify::text', updateMountCommand);
+        for (const choice of [mode, noLimit])
+            choice.connect('notify::selected', updateMountCommand);
+        // Keep the helper's initial text aligned with the current form state.
+        updateMountCommand();
         group.add(this._row('Save definition', 'This does not mount anything', [
+            commandInfo,
             this._button('Save', () => {
                 const payload = {id: mount?.id, label: label.text, remote: remote.text, path: path.text};
                 if (!legacy || cacheChanged)
@@ -456,7 +513,27 @@ export default class RclonePreferences extends ExtensionPreferences {
         const scroll = new Gtk.ScrolledWindow({min_content_height: 100, child: destinations});
         group.add(this._row('Destinations · one per line', 'Explicit remote:path or local folder', []));
         group.add(scroll);
+        const commandInfo = commandButton(() => '', () => this._copyCommand(commandInfo));
+        const updateTaskCommand = () => {
+            const buffer = destinations.buffer;
+            const targets = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), false)
+                .split('\n').map(line => line.trim()).filter(Boolean);
+            const sourceText = commandArg(source.text, 'source');
+            const targetText = commandArg(targets[0], 'destination');
+            const args = ['rclone', action.selected === 1 ? 'sync' : 'copy', sourceText,
+                targetText, '--transfers', '8', '--checkers', '16', '--stats', '1s',
+                '--stats-one-line', '--rc', '--rc-addr', '127.0.0.1:<allocated port>'];
+            let preview = args.join(' ');
+            if (targets.length > 1)
+                preview += `\n(+ ${targets.length - 1} more destination${targets.length === 2 ? '' : 's'}, run sequentially)`;
+            commandInfo.set_tooltip_text(preview);
+        };
+        action.connect('notify::selected', updateTaskCommand);
+        source.connect('notify::text', updateTaskCommand);
+        destinations.buffer.connect('changed', updateTaskCommand);
+        updateTaskCommand();
         group.add(this._row('Save definition', 'This does not start a transfer', [
+            commandInfo,
             this._button('Save', () => {
                 const buffer = destinations.buffer;
                 const lines = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), false)
@@ -509,9 +586,19 @@ export default class RclonePreferences extends ExtensionPreferences {
             time.visible = frequency.selected !== 0;
             weekday.visible = frequency.selected === 2;
         });
+        const commandInfo = commandButton(() => '', () => this._copyCommand(commandInfo));
+        const updateBisyncCommand = () => {
+            const base = `rclone bisync ${commandArg(path1.text, 'path1')} ${commandArg(path2.text, 'path2')} --transfers 8 --checkers 16 --stats 1s --stats-one-line --rc --rc-addr 127.0.0.1:<allocated port>`;
+            commandInfo.set_tooltip_text(`${base}\nResync adds --resync --resync-mode ${modeValues[mode.selected]}.`);
+        };
+        for (const entry of [path1, path2])
+            entry.connect('notify::text', updateBisyncCommand);
+        mode.connect('notify::selected', updateBisyncCommand);
+        updateBisyncCommand();
         group.add(this._row('Bisync safety',
             'Regular runs propagate changes and deletions both ways. Resync can overwrite same-named files according to the selected preference. Back up important data first.', []));
         group.add(this._row('Save definition', 'This does not change either folder', [
+            commandInfo,
             this._button('Save', () => this._perform('save-bisync', JSON.stringify({
                 id: item?.id,
                 name: name.text,

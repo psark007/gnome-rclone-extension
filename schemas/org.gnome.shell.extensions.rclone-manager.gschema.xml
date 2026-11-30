@@ -6,5 +6,10 @@
       <summary>Rclone data directory</summary>
       <description>Directory containing Rclone mount, task, and Bisync definitions.</description>
     </key>
+    <key name="last-tab" type="s">
+      <default>'mounts'</default>
+      <summary>Last selected panel tab</summary>
+      <description>Restore the last selected Mounts or Tasks tab when the panel opens.</description>
+    </key>
   </schema>
 </schemalist>

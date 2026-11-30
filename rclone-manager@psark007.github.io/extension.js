@@ -88,13 +88,14 @@ class Indicator extends PanelMenu.Button {
         this._extension = extension;
         this._backend = `${extension.path}/backend.py`;
         this._settings = extension.getSettings();
+        const savedTab = this._settings.get_string('last-tab');
         this._stopped = false;
         this._refreshing = false;
         this._busy = false;
         this._pending = null;
         this._waitMount = null;
         this._clearSamples = 0;
-        this._tab = 'mounts';
+        this._tab = savedTab === 'tasks' ? 'tasks' : 'mounts';
         this._data = {mounts: [], tasks: [], bisyncs: [], activeTaskUnits: []};
         this._message = '';
         this._panelBox = new St.BoxLayout({orientation: Clutter.Orientation.HORIZONTAL,
@@ -263,6 +264,7 @@ class Indicator extends PanelMenu.Button {
                 if (this._tab === tab)
                     return;
                 this._tab = tab;
+                this._settings.set_string('last-tab', tab);
                 this._pending = null;
                 this._message = '';
                 this._draw();
