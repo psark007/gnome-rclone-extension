@@ -34,7 +34,8 @@ class BackendTests(unittest.TestCase):
     def test_fresh_install_does_not_make_config_or_run_commands(self):
         with mock.patch.object(backend, "active_tasks", return_value=[]), \
                 mock.patch.object(backend, "command", side_effect=AssertionError("should not execute")):
-            self.assertEqual(backend.snapshot(), {"mounts": [], "tasks": [], "activeTaskUnits": []})
+            self.assertEqual(backend.snapshot(), {"mounts": [], "tasks": [], "activeTaskUnits": [],
+                                                  "pipelines": []})
         self.assertFalse(backend.CONFIG.exists())
         self.assertFalse(backend.STATE.exists())
 
@@ -93,6 +94,64 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(args[args.index("--checkers") + 1], "16")
         self.assertEqual(backend.read_state()[item["id"]]["status"], "Completed")
         self.assertEqual((backend.STATE / "runs.json").stat().st_mode & 0o777, 0o600)
+
+    def test_local_and_remote_directions_are_supported(self):
+        source = Path(self.temp.name) / "local-source"
+        destination = Path(self.temp.name) / "local-destination"
+        source.mkdir()
+        destination.mkdir()
+        local = backend.save_task({"name": "Local copy", "action": "copy", "direction": "local",
+                                   "source": str(source), "destinations": [str(destination)]})
+        remote = backend.save_task({"name": "Remote copy", "action": "copy", "direction": "remote",
+                                    "source": "source:folder", "destinations": ["target:folder"]})
+        self.assertEqual(local["message"], "Task saved")
+        self.assertEqual(remote["message"], "Task saved")
+        commands = []
+
+        def fake_run(args, **kwargs):
+            commands.append(args)
+            return subprocess.CompletedProcess(args, 0)
+
+        with mock.patch.object(backend, "tool", side_effect=lambda name: name), \
+                mock.patch.object(backend.subprocess, "run", side_effect=fake_run):
+            for item in backend.read_list("tasks"):
+                self.assertEqual(backend.worker(item["id"], reverse=False), 0)
+        self.assertEqual([(args[2], args[3]) for args in commands], [
+            (str(source), str(destination)), ("source:folder", "target:folder")])
+
+    def test_copy_task_converts_to_bisync_and_keeps_shared_order(self):
+        first = Path(self.temp.name) / "first"
+        second = Path(self.temp.name) / "second"
+        first.mkdir()
+        second.mkdir()
+        backend.save_task({"name": "Convert me", "action": "copy", "direction": "local",
+                           "source": str(first), "destinations": [str(second)]})
+        task = backend.read_list("tasks")[0]
+        with mock.patch.object(backend, "active_tasks", return_value=[]):
+            result = backend.convert_task({"from": "task", "to": "bisync", "id": task["id"],
+                "name": task["name"], "path1": str(first), "path2": str(second),
+                "resyncMode": "path1", "schedule": None})
+        self.assertIn("type changed", result["message"])
+        self.assertEqual(backend.read_list("tasks"), [])
+        self.assertEqual(backend.read_list("bisyncs")[0]["id"], task["id"])
+        self.assertEqual(backend.ordered_task_ids(), [task["id"]])
+
+    def test_pipeline_saves_ordered_steps_and_requires_unscheduled_steps(self):
+        source = Path(self.temp.name) / "pipeline-source"
+        source.mkdir()
+        backend.save_task({"name": "Step one", "action": "copy", "direction": "upload",
+                           "source": str(source), "destinations": ["sample:folder"]})
+        task = backend.read_list("tasks")[0]
+        payload = {"name": "Weekly backup", "steps": [{"type": "task", "id": task["id"]}],
+                   "schedule": {"frequency": "weekly", "weekday": "sunday", "time": "03:00"}}
+        with mock.patch.object(backend, "sync_pipeline_schedule"):
+            backend.save_pipeline(payload)
+        pipeline = backend.read_list("pipelines")[0]
+        self.assertEqual(pipeline["steps"], payload["steps"])
+        with self.assertRaisesRegex(backend.UserError, "Turn off this task's schedule"):
+            backend.save_task({"id": task["id"], "name": task["name"], "action": "copy",
+                "direction": "upload", "source": str(source), "destinations": ["sample:folder"],
+                "schedule": {"frequency": "daily", "time": "04:00"}})
 
     def test_failure_skips_remaining_destinations(self):
         source = Path(self.temp.name) / "source"

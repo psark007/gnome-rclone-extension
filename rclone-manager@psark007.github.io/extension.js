@@ -81,6 +81,11 @@ function recentRun(entry, prefix) {
     return {summary, info: info.join(' · ')};
 }
 
+function directionLabel(direction) {
+    return ({upload: 'Upload', download: 'Download', remote: 'Remote → remote', local: 'Local → local'})[direction]
+        || 'Transfer';
+}
+
 const Indicator = GObject.registerClass(
 class Indicator extends PanelMenu.Button {
     _init(extension) {
@@ -91,10 +96,17 @@ class Indicator extends PanelMenu.Button {
         const savedTab = this._settings.get_string('last-tab');
         this._stopped = false;
         this._refreshing = false;
+        this._menuOpen = false;
+        this._renderedSignature = null;
+        this._refreshInterval = 0;
+        this._timer = 0;
         this._busy = false;
         this._pending = null;
         this._waitMount = null;
         this._clearSamples = 0;
+        this._scrollPositions = {mounts: 0, tasks: 0};
+        this._contentScrollView = null;
+        this._contentScrollTab = null;
         this._tab = savedTab === 'tasks' ? 'tasks' : 'mounts';
         this._data = {mounts: [], tasks: [], bisyncs: [], activeTaskUnits: []};
         this._message = '';
@@ -107,12 +119,37 @@ class Indicator extends PanelMenu.Button {
         this._panelBox.add_child(this._activity);
         this.add_child(this._panelBox);
         this.menu.actor.add_style_class_name('rclone-popup');
+        this.menu.connect('open-state-changed', (_menu, isOpen) => this._setMenuOpen(isOpen));
         this._draw();
         this._refresh();
-        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+        this._setRefreshInterval(30);
+    }
+
+    _setMenuOpen(isOpen) {
+        this._menuOpen = isOpen;
+        this._setRefreshInterval(isOpen ? 5 : 30);
+        if (isOpen) {
+            if (this._renderedSignature !== this._currentRenderSignature())
+                this._draw();
+            this._refresh();
+        }
+    }
+
+    _setRefreshInterval(seconds) {
+        if (this._refreshInterval === seconds && this._timer)
+            return;
+        if (this._timer)
+            GLib.Source.remove(this._timer);
+        this._refreshInterval = seconds;
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
             this._refresh();
             return GLib.SOURCE_CONTINUE;
         });
+    }
+
+    _currentRenderSignature() {
+        return JSON.stringify([this._data, this._waitMount, this._clearSamples,
+            this._pending, this._message]);
     }
 
     async _refresh() {
@@ -120,6 +157,7 @@ class Indicator extends PanelMenu.Button {
             return;
         this._refreshing = true;
         try {
+            const previousSignature = this._currentRenderSignature();
             const data = await backend(this._backend, '--config-dir', this._settings.get_string('config-dir'), 'snapshot');
             if (this._stopped)
                 return;
@@ -132,11 +170,14 @@ class Indicator extends PanelMenu.Button {
                     this._waitMount = null;
             }
             this._updateIndicator();
-            this._draw();
+            if (this._menuOpen && previousSignature !== this._currentRenderSignature())
+                this._draw();
         } catch (error) {
             if (!this._stopped) {
+                const previousSignature = this._currentRenderSignature();
                 this._message = `Status unavailable: ${error.message}`;
-                this._draw();
+                if (this._menuOpen && previousSignature !== this._currentRenderSignature())
+                    this._draw();
             }
         } finally {
             this._refreshing = false;
@@ -146,7 +187,8 @@ class Indicator extends PanelMenu.Button {
     _updateIndicator() {
         const mounted = this._data.mounts.filter(mount => mount.mounted).length;
         // Include active task services without a saved definition in the count.
-        const running = this._data.activeTaskUnits.length;
+        const running = this._data.activeTaskUnits.filter(unit =>
+            !unit.startsWith('noctalia-rclone-pipeline-')).length;
         const counts = [];
         if (mounted > 0)
             counts.push(`${mounted}M`);
@@ -191,16 +233,23 @@ class Indicator extends PanelMenu.Button {
             this._draw();
     }
 
-    _item(text, callback, sensitive = true) {
+    _item(text, callback, sensitive = true, parent = null) {
         const item = new PopupMenu.PopupMenuItem(text);
         item.label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
         item.setSensitive(sensitive);
         if (callback)
             item.connect('activate', callback);
-        this.menu.addMenuItem(item);
+        if (parent)
+            parent.add_child(item);
+        else
+            this.menu.addMenuItem(item);
     }
 
-    _row(title, subtitle, controls) {
+    _row(title, subtitle, controls, parent = null) {
+        // PopupMenu.removeAll() destroys its menu item actors. Never cache or
+        // reparent row actors across a redraw: mutating a destroyed St.Label
+        // from a later refresh crashes GNOME Shell (and affects both mounts
+        // and tasks, which share this renderer).
         const row = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         const text = new St.BoxLayout({
             orientation: Clutter.Orientation.VERTICAL,
@@ -239,7 +288,12 @@ class Indicator extends PanelMenu.Button {
                 button.opacity = 128;
             row.add_child(button);
         }
-        this.menu.addMenuItem(row);
+        if (parent) {
+            parent.add_child(row);
+        } else if (!parent) {
+            this.menu.addMenuItem(row);
+        }
+        return row;
     }
 
     _tabs(mounts, tasks, bisyncs) {
@@ -295,13 +349,42 @@ class Indicator extends PanelMenu.Button {
     _draw() {
         if (this._stopped)
             return;
+        if (this._contentScrollView && this._contentScrollTab)
+            this._scrollPositions[this._contentScrollTab] = this._contentScrollView.vadjustment.value;
         this.menu.removeAll();
+        this._contentScrollList = null;
         this.menu.actor.set_width(MENU_WIDTH);
-        const {mounts, tasks, bisyncs = []} = this._data;
+        const {mounts, tasks, bisyncs = [], pipelines = []} = this._data;
         this._tabs(mounts, tasks, bisyncs);
+        const monitorHeight = Main.layoutManager.primaryMonitor?.height || 900;
+        const scrollHeight = Math.max(180, Math.min(560, Math.floor(monitorHeight * 0.52)));
+        const scrollList = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true});
+        const scrollView = new St.ScrollView({style_class: 'rclone-content-scroll',
+            x_expand: true});
+        scrollView.set_policy(St.PolicyType.NEVER, St.PolicyType.AUTOMATIC);
+        scrollView.set_style(`max-height: ${scrollHeight}px;`);
+        scrollView.set_child(scrollList);
+        const scrollTab = this._tab;
+        const adjustment = scrollView.vadjustment;
+        this._contentScrollView = scrollView;
+        this._contentScrollTab = scrollTab;
+        adjustment.connect('notify::value', () => {
+            this._scrollPositions[scrollTab] = adjustment.value;
+        });
+        const savedPosition = this._scrollPositions[scrollTab] || 0;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            if (this._contentScrollView === scrollView)
+                adjustment.value = Math.min(savedPosition, Math.max(0, adjustment.upper - adjustment.page_size));
+            return GLib.SOURCE_REMOVE;
+        });
+        const scrollRow = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        scrollRow.add_child(scrollView);
+        this.menu.addMenuItem(scrollRow);
+        this._contentScrollList = scrollList;
         if (this._tab === 'mounts') {
             if (!mounts.length)
-                this._item('No entries · add one in Preferences', null, false);
+                this._item('No entries · add one in Preferences', null, false, scrollList);
             for (const mount of mounts) {
                 let details = mount.mounted
                     ? mount.stats
@@ -336,129 +419,169 @@ class Indicator extends PanelMenu.Button {
                         kind: 'primary',
                         enabled: mount.status !== 'Starting',
                         activate: () => this._action('mount', mount.id)}];
-                this._row(mount.label, details, controls);
+                this._row(mount.label, details, controls, scrollList, `mount:${mount.id}`);
             }
         } else {
-            if (!tasks.length && !bisyncs.length)
-                this._item('No tasks · add one in Preferences', null, false);
-            for (const task of tasks) {
+            if (!tasks.length && !bisyncs.length && !pipelines.length)
+                this._item('No tasks · add one in Preferences', null, false, scrollList);
+            const orderedTasks = [
+                ...tasks.map(item => ({...item, entryType: 'task'})),
+                ...bisyncs.map(item => ({...item, entryType: 'bisync'})),
+            ].sort((left, right) => (left.order || 0) - (right.order || 0));
+            for (const ordered of orderedTasks) {
+                if (ordered.entryType === 'task') {
+                    const task = ordered;
+                    const controls = [];
+                    const details = [];
+                    details.push(directionLabel(task.direction));
+                    if (task.schedule) {
+                        const when = task.schedule.frequency === 'daily'
+                            ? `Daily at ${task.schedule.time}`
+                            : `${task.schedule.weekday[0].toUpperCase()}${task.schedule.weekday.slice(1)} at ${task.schedule.time}`;
+                        details.push(`Scheduled · ${when} local time`);
+                    }
+                    const history = task.history || [];
+                    if (task.running) {
+                        const index = task.destination ? ` ${task.destination}/${task.total}` : '';
+                        const progress = task.stats
+                            ? `${bytes(task.stats.bytes)} / ${bytes(task.stats.totalBytes)} · ${bytes(task.stats.speed)}/s · ${task.stats.errors ?? '?'} errors`
+                            : 'Progress unavailable';
+                        details.push(task.status === 'Starting' ? 'Starting transfer…'
+                            : `Copy/sync destination${index || ' ?'} · ${progress}`);
+                        const stopping = this._pending?.action === 'stop' && this._pending.id === task.id;
+                        if (stopping)
+                            details[0] = 'Stop this transfer? Incomplete files may remain.';
+                        controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
+                            activate: () => this._confirm('stop', task.id)});
+                    } else {
+                        const running = this._pending?.action === 'run' && this._pending.id === task.id;
+                        const reversed = this._pending?.action === 'reverse' && this._pending.id === task.id;
+                        if (running || reversed) {
+                            if (task.action === 'sync')
+                                details.push(reversed
+                                    ? 'Reverse Sync swaps source and destination; it can delete files at the new destination. Confirm to proceed.'
+                                    : 'Sync can delete destination-only files. Confirm to proceed.');
+                            else
+                                details.push(reversed ? 'Reverse swaps source and destination for this run.'
+                                    : 'Confirm this manual copy.');
+                        }
+                        controls.push({label: running ? `Confirm ${task.action.toUpperCase()}` : 'Run', kind: 'primary',
+                            activate: () => this._confirm('run', task.id)});
+                        controls.push(reversed
+                            ? {label: task.action === 'sync' ? 'Confirm Reverse Sync' : 'Confirm Reverse',
+                                kind: task.action === 'sync' ? 'danger' : undefined,
+                                activate: () => this._confirm('reverse', task.id)}
+                            : {label: 'Reverse', enabled: task.destinations === 1,
+                                name: task.destinations === 1 ? 'Reverse source and destination'
+                                    : 'Reverse requires a single destination',
+                                activate: () => this._confirm('reverse', task.id)});
+                    }
+                    if (!task.running && task.status === 'Failed' && !history.length)
+                        details.push(task.exitCode !== null && task.exitCode !== undefined
+                            ? `Copy/sync failed at ${task.destination || '?'}/${task.total || task.destinations} (exit ${task.exitCode})${task.log ? ' · Log available' : ''}`
+                            : `Copy/sync failed: ${task.failure || 'see service journal'}${task.log ? ' · Log available' : ''}`);
+                    if (history.length) {
+                        const latest = recentRun(history[0], 'Last');
+                        details.push(latest.summary);
+                        if (!task.running && this._pending?.id !== task.id && latest.info)
+                            details.push(latest.info);
+                        if (history.length > 1)
+                            details.push(recentRun(history[1], 'Before').summary);
+                    } else if (!task.running && task.status === 'Ready') {
+                        details.push('Never run');
+                    }
+                    this._row(`${task.name} · ${task.action.toUpperCase()} · ${task.status}`, details, controls,
+                        scrollList, `task:${task.id}`);
+                } else {
+                    const item = ordered;
+                    const controls = [];
+                    const details = [`Path 1: ${item.path1}`, `Path 2: ${item.path2}`];
+                    if (item.schedule) {
+                        const when = item.schedule.frequency === 'daily'
+                            ? `Daily at ${item.schedule.time}`
+                            : `${item.schedule.weekday[0].toUpperCase()}${item.schedule.weekday.slice(1)} at ${item.schedule.time}`;
+                        details.push(`Scheduled · ${when} local time`);
+                    }
+                    const history = item.history || [];
+                    if (item.running) {
+                        const progress = item.stats
+                            ? `${bytes(item.stats.bytes)} / ${bytes(item.stats.totalBytes)} · ${bytes(item.stats.speed)}/s · ${item.stats.errors ?? '?'} errors`
+                            : 'Progress unavailable';
+                        details.push(item.status === 'Starting' ? 'Starting Bisync…' : `Running · ${progress}`);
+                        const stopping = this._pending?.action === 'stop-bisync' && this._pending.id === item.id;
+                        if (stopping)
+                            details.push('Confirm stopping; Bisync will receive a graceful interrupt.');
+                        controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
+                            activate: () => this._confirm('stop-bisync', item.id)});
+                    } else {
+                        const running = this._pending?.action === 'run-bisync' && this._pending.id === item.id;
+                        const resync = this._pending?.action === 'resync-bisync' && this._pending.id === item.id;
+                        if (running)
+                            details.push('Bisync needs a saved baseline and propagates changes and deletions both ways. Use Resync for first setup. Confirm to proceed.');
+                        if (resync)
+                            details.push(`Resync resets the baseline and may restore deleted files; ${item.resyncMode} is preferred for conflicts. Review both folders before confirming.`);
+                        controls.push({label: running ? 'Confirm Run' : 'Run', kind: 'primary',
+                            activate: () => this._confirm('run-bisync', item.id)});
+                        controls.push({label: resync ? 'Confirm Resync' : 'Resync',
+                            kind: resync ? 'danger' : undefined,
+                            activate: () => this._confirm('resync-bisync', item.id)});
+                    }
+                    if (!item.running && item.status === 'Failed') {
+                        if (item.exitCode === 7) {
+                            details.push('Bisync aborted critically; inspect its log and review both folders before resyncing.');
+                        } else if (!history.length) {
+                            details.push(item.exitCode !== null && item.exitCode !== undefined
+                                ? `Bisync failed (exit ${item.exitCode})${item.log ? ' · Log available' : ''}`
+                                : `Bisync failed: ${item.failure || 'see service journal'}${item.log ? ' · Log available' : ''}`);
+                        }
+                    }
+                    if (history.length) {
+                        details.push(recentRun(history[0], 'Last').summary);
+                        if (recentRun(history[0], 'Last').info)
+                            details.push(recentRun(history[0], 'Last').info);
+                        if (history.length > 1)
+                            details.push(recentRun(history[1], 'Before').summary);
+                    } else if (!item.running && item.status === 'Ready') {
+                        details.push(`Resync preference: ${item.resyncMode}`);
+                    }
+                    this._row(`${item.name} · BISYNC · ${item.status}`, details, controls,
+                        scrollList, `bisync:${item.id}`);
+                }
+            }
+            if (pipelines.length)
+                this._item('Pipelines', null, false, scrollList);
+            for (const pipeline of pipelines) {
                 const controls = [];
                 const details = [];
-                details.push(task.direction === 'upload' ? 'Upload' : 'Download');
-                if (task.schedule) {
-                    const when = task.schedule.frequency === 'daily'
-                        ? `Daily at ${task.schedule.time}`
-                        : `${task.schedule.weekday[0].toUpperCase()}${task.schedule.weekday.slice(1)} at ${task.schedule.time}`;
+                if (pipeline.schedule) {
+                    const when = pipeline.schedule.frequency === 'daily'
+                        ? `Daily at ${pipeline.schedule.time}`
+                        : `${pipeline.schedule.weekday[0].toUpperCase()}${pipeline.schedule.weekday.slice(1)} at ${pipeline.schedule.time}`;
                     details.push(`Scheduled · ${when} local time`);
                 }
-                const history = task.history || [];
-                if (task.running) {
-                    const index = task.destination ? ` ${task.destination}/${task.total}` : '';
-                    const progress = task.stats
-                        ? `${bytes(task.stats.bytes)} / ${bytes(task.stats.totalBytes)} · ${bytes(task.stats.speed)}/s · ${task.stats.errors ?? '?'} errors`
-                        : 'Progress unavailable';
-                    details.push(task.status === 'Starting' ? 'Starting transfer…'
-                        : `Copy/sync destination${index || ' ?'} · ${progress}`);
-                    const stopping = this._pending?.action === 'stop' && this._pending.id === task.id;
+                if (pipeline.running) {
+                    details.push(pipeline.currentStepName
+                        ? `Running step ${pipeline.step}/${pipeline.total} · ${pipeline.currentStepName}`
+                        : `Running · step ${pipeline.step || 0}/${pipeline.total || pipeline.steps.length}`);
+                    const stopping = this._pending?.action === 'stop-pipeline' && this._pending.id === pipeline.id;
                     if (stopping)
-                        details[0] = 'Stop this transfer? Incomplete files may remain.';
+                        details.push('Confirm stopping the pipeline and its current task.');
                     controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
-                        activate: () => this._confirm('stop', task.id)});
+                        activate: () => this._confirm('stop-pipeline', pipeline.id)});
                 } else {
-                    const running = this._pending?.action === 'run' && this._pending.id === task.id;
-                    const reversed = this._pending?.action === 'reverse' && this._pending.id === task.id;
-                    if (running || reversed) {
-                        if (task.action === 'sync')
-                            details.push(reversed
-                                ? 'Reverse Sync swaps source and destination; it can delete files at the new destination. Confirm to proceed.'
-                                : 'Sync can delete destination-only files. Confirm to proceed.');
-                        else
-                            details.push(reversed ? 'Reverse swaps source and destination for this run.'
-                                : 'Confirm this manual copy.');
-                    }
-                    controls.push({label: running ? `Confirm ${task.action.toUpperCase()}` : 'Run', kind: 'primary',
-                        activate: () => this._confirm('run', task.id)});
-                    controls.push(reversed
-                        ? {label: task.action === 'sync' ? 'Confirm Reverse Sync' : 'Confirm Reverse',
-                            kind: task.action === 'sync' ? 'danger' : undefined,
-                            activate: () => this._confirm('reverse', task.id)}
-                        : {label: 'Reverse', enabled: task.destinations === 1,
-                            name: task.destinations === 1 ? 'Reverse source and destination'
-                                : 'Reverse requires a single destination',
-                            activate: () => this._confirm('reverse', task.id)});
-                }
-                if (!task.running && task.status === 'Failed' && !history.length)
-                    details.push(task.exitCode !== null && task.exitCode !== undefined
-                        ? `Copy/sync failed at ${task.destination || '?'}/${task.total || task.destinations} (exit ${task.exitCode})${task.log ? ' · Log available' : ''}`
-                        : `Copy/sync failed: ${task.failure || 'see service journal'}${task.log ? ' · Log available' : ''}`);
-                if (history.length) {
-                    const latest = recentRun(history[0], 'Last');
-                    details.push(latest.summary);
-                    if (!task.running && this._pending?.id !== task.id && latest.info)
-                        details.push(latest.info);
-                    if (history.length > 1)
-                        details.push(recentRun(history[1], 'Before').summary);
-                } else if (!task.running && !details.length) {
-                    details.push('Never run');
-                }
-                this._row(`${task.name} · ${task.action.toUpperCase()} · ${task.status}`, details, controls);
-            }
-            if (bisyncs.length) {
-                this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-                this._item('Bisync pairs', null, false);
-            }
-            for (const item of bisyncs) {
-                const controls = [];
-                const details = [`Path 1: ${item.path1}`, `Path 2: ${item.path2}`];
-                if (item.schedule) {
-                    const when = item.schedule.frequency === 'daily'
-                        ? `Daily at ${item.schedule.time}`
-                        : `${item.schedule.weekday[0].toUpperCase()}${item.schedule.weekday.slice(1)} at ${item.schedule.time}`;
-                    details.push(`Scheduled · ${when} local time`);
-                }
-                const history = item.history || [];
-                if (item.running) {
-                    const progress = item.stats
-                        ? `${bytes(item.stats.bytes)} / ${bytes(item.stats.totalBytes)} · ${bytes(item.stats.speed)}/s · ${item.stats.errors ?? '?'} errors`
-                        : 'Progress unavailable';
-                    details.push(item.status === 'Starting' ? 'Starting Bisync…' : `Running · ${progress}`);
-                    const stopping = this._pending?.action === 'stop-bisync' && this._pending.id === item.id;
-                    if (stopping)
-                        details.push('Confirm stopping; Bisync will receive a graceful interrupt.');
-                    controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
-                        activate: () => this._confirm('stop-bisync', item.id)});
-                } else {
-                    const running = this._pending?.action === 'run-bisync' && this._pending.id === item.id;
-                    const resync = this._pending?.action === 'resync-bisync' && this._pending.id === item.id;
+                    const running = this._pending?.action === 'run-pipeline' && this._pending.id === pipeline.id;
                     if (running)
-                        details.push('Bisync needs a saved baseline and propagates changes and deletions both ways. Use Resync for first setup. Confirm to proceed.');
-                    if (resync)
-                        details.push(`Resync resets the baseline and may restore deleted files; ${item.resyncMode} is preferred for conflicts. Review both folders before confirming.`);
+                        details.push('This runs the listed tasks in order and stops on the first failure. Sync can delete destination-only files; Bisync changes propagate both ways. Confirm to proceed.');
                     controls.push({label: running ? 'Confirm Run' : 'Run', kind: 'primary',
-                        activate: () => this._confirm('run-bisync', item.id)});
-                    controls.push({label: resync ? 'Confirm Resync' : 'Resync',
-                        kind: resync ? 'danger' : undefined,
-                        activate: () => this._confirm('resync-bisync', item.id)});
+                        activate: () => this._confirm('run-pipeline', pipeline.id)});
                 }
-                if (!item.running && item.status === 'Failed') {
-                    if (item.exitCode === 7) {
-                        details.push('Bisync aborted critically; inspect its log and review both folders before resyncing.');
-                    } else if (!history.length) {
-                        details.push(item.exitCode !== null && item.exitCode !== undefined
-                            ? `Bisync failed (exit ${item.exitCode})${item.log ? ' · Log available' : ''}`
-                            : `Bisync failed: ${item.failure || 'see service journal'}${item.log ? ' · Log available' : ''}`);
-                    }
-                }
-                if (history.length) {
+                const history = pipeline.history || [];
+                if (history.length)
                     details.push(recentRun(history[0], 'Last').summary);
-                    if (recentRun(history[0], 'Last').info)
-                        details.push(recentRun(history[0], 'Last').info);
-                    if (history.length > 1)
-                        details.push(recentRun(history[1], 'Before').summary);
-                } else if (!item.running && item.status === 'Ready') {
-                    details.push(`Resync preference: ${item.resyncMode}`);
-                }
-                this._row(`${item.name} · BISYNC · ${item.status}`, details, controls);
+                if (pipeline.failure)
+                    details.push(pipeline.failure);
+                this._row(`${pipeline.name} · PIPELINE · ${pipeline.status}`, details, controls,
+                    scrollList, `pipeline:${pipeline.id}`);
             }
         }
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -468,6 +591,7 @@ class Indicator extends PanelMenu.Button {
             {label: 'Preferences…', activate: () => this._extension.openPreferences()},
             {icon: 'view-refresh-symbolic', name: 'Refresh status', activate: () => this._refresh()},
         ]);
+        this._renderedSignature = this._currentRenderSignature();
     }
 
     destroy() {

@@ -25,6 +25,21 @@ function commandButton(preview, onClick) {
     return button;
 }
 
+function directionLabel(direction) {
+    return ({upload: 'Local → remote (upload)', download: 'Remote → local (download)',
+        remote: 'Remote → remote', local: 'Local → local'})[direction] || 'Local → remote (upload)';
+}
+
+function inferDirection(source, destination) {
+    const sourceRemote = String(source || '').includes(':');
+    const destinationRemote = String(destination || '').includes(':');
+    if (sourceRemote && destinationRemote)
+        return 'remote';
+    if (!sourceRemote && !destinationRemote)
+        return 'local';
+    return sourceRemote ? 'download' : 'upload';
+}
+
 export default class RclonePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         this._window = window;
@@ -282,13 +297,21 @@ export default class RclonePreferences extends ExtensionPreferences {
             this._mountList.add(row);
         }
         this._taskList = new Adw.PreferencesGroup({title: 'Transfer tasks',
-            description: 'Copy preserves destination-only files. Sync deletes them. Bisync propagates changes both ways and can run on a schedule. Resync stays manual. Reverse swaps source and destination for one run.'});
+            description: 'Copy preserves destination-only files. Sync deletes them. Bisync propagates changes both ways. Reverse swaps one destination for a run.'});
         this._taskPage.add(this._taskList);
         this._taskList.add(this._row('Add a task', 'Saving a definition does not start a transfer', [
-            this._button('Copy / Sync', () => this._taskForm()),
-            this._button('Bisync pair', () => this._bisyncForm()),
+            this._button('Add task', () => this._taskForm()),
         ]));
-        for (const task of data.tasks) {
+        const entriesById = new Map([
+            ...(data.tasks || []).map(task => [task.id, {...task, _kind: 'task'}]),
+            ...(data.bisyncs || []).map(item => [item.id, {...item, _kind: 'bisync'}]),
+        ]);
+        const taskOrder = data.taskOrder || [...(data.tasks || []).map(item => item.id),
+            ...(data.bisyncs || []).map(item => item.id)];
+        for (const id of taskOrder) {
+            const entry = entriesById.get(id);
+            if (!entry)
+                continue;
             let awaiting = false;
             const remove = this._button('Remove', () => {
                 if (!awaiting) {
@@ -296,18 +319,26 @@ export default class RclonePreferences extends ExtensionPreferences {
                     remove.label = 'Confirm Remove';
                     return;
                 }
-                this._perform('delete-task', task.id);
+                this._perform(entry._kind === 'task' ? 'delete-task' : 'delete-bisync', entry.id);
             }, true);
-            const scheduleText = task.schedule
-                ? ` · ${task.schedule.frequency === 'daily' ? 'Daily' : `Weekly ${task.schedule.weekday}`} at ${task.schedule.time}`
+            const scheduleText = entry.schedule
+                ? ` · ${entry.schedule.frequency === 'daily' ? 'Daily' : `Weekly ${entry.schedule.weekday}`} at ${entry.schedule.time}`
                 : '';
-            const row = this._row(task.name,
-                `${task.action.toUpperCase()} · ${task.direction} · ${task.source} → ${task.destinations.join('; ')}${scheduleText}`,
-                [this._button('Edit', () => this._taskForm(task)), remove]);
-            this._makeReorderable(row, 'tasks', task.id);
+            const subtitle = entry._kind === 'task'
+                ? `${entry.action.toUpperCase()} · ${directionLabel(entry.direction)} · ${entry.source} → ${entry.destinations.join('; ')}${scheduleText}`
+                : `${entry.path1} ↔ ${entry.path2} · Resync prefers ${entry.resyncMode}${scheduleText}`;
+            const row = this._row(entry._kind === 'task' ? entry.name : `${entry.name} · BISYNC`, subtitle,
+                [this._button('Edit', () => this._taskForm(entry)), remove]);
+            this._makeReorderable(row, 'tasks', entry.id);
             this._taskList.add(row);
         }
-        for (const item of data.bisyncs) {
+        this._pipelineList = new Adw.PreferencesGroup({title: 'Pipelines',
+            description: 'Run saved Copy, Sync, and Bisync tasks in order. A pipeline stops at the first failure.'});
+        this._taskPage.add(this._pipelineList);
+        this._pipelineList.add(this._row('Add a pipeline', 'Scheduled pipelines require task schedules to be off', [
+            this._button('Add', () => this._pipelineForm()),
+        ]));
+        for (const pipeline of data.pipelines || []) {
             let awaiting = false;
             const remove = this._button('Remove', () => {
                 if (!awaiting) {
@@ -315,16 +346,18 @@ export default class RclonePreferences extends ExtensionPreferences {
                     remove.label = 'Confirm Remove';
                     return;
                 }
-                this._perform('delete-bisync', item.id);
+                this._perform('delete-pipeline', pipeline.id);
             }, true);
-            const scheduleText = item.schedule
-                ? ` · ${item.schedule.frequency === 'daily' ? 'Daily' : `Weekly ${item.schedule.weekday}`} at ${item.schedule.time}`
+            const scheduleText = pipeline.schedule
+                ? ` · ${pipeline.schedule.frequency === 'daily' ? 'Daily' : `Weekly ${pipeline.schedule.weekday}`} at ${pipeline.schedule.time}`
                 : '';
-            const row = this._row(`${item.name} · BISYNC`,
-                `${item.path1} ↔ ${item.path2} · Resync prefers ${item.resyncMode}${scheduleText}`,
-                [this._button('Edit', () => this._bisyncForm(item)), remove]);
-            this._makeReorderable(row, 'bisyncs', item.id);
-            this._taskList.add(row);
+            const names = pipeline.steps.map(step => {
+                const item = entriesById.get(step.id);
+                return item ? item.name : 'Missing task';
+            });
+            const row = this._row(pipeline.name, `${names.join(' → ')}${scheduleText}`,
+                [this._button('Edit', () => this._pipelineForm(pipeline)), remove]);
+            this._pipelineList.add(row);
         }
         this._diagnostics();
     }
@@ -482,138 +515,259 @@ export default class RclonePreferences extends ExtensionPreferences {
     _taskForm(task = null) {
         if (this._taskEditor)
             this._taskPage.remove(this._taskEditor);
-        const group = new Adw.PreferencesGroup({title: task ? 'Edit task' : 'Add task',
-            description: 'Destinations run sequentially in one independent user service. A fresh install starts empty.'});
+        const originalType = task?._kind || (task?.path1 ? 'bisync' : null);
+        const group = new Adw.PreferencesGroup({title: task ? 'Edit transfer' : 'Add transfer',
+            description: 'Copy, Sync, and Bisync entries share one list and can run alone or as pipeline steps.'});
         this._taskPage.add(group);
         this._taskEditor = group;
-        const name = this._entry('Task name', task?.name || '');
-        const action = this._choice('Action', ['Copy', 'Sync'], task?.action === 'sync' ? 1 : 0);
-        const direction = this._choice('Direction', ['Local → remote (upload)', 'Remote → local (download)'],
-            task?.direction === 'download' ? 1 : 0);
-        const source = this._entry('Source (local path or remote:path)', task?.source || '');
+
+        const name = this._entry('Name', task?.name || '');
+        const type = this._choice('Type', ['Copy', 'Sync', 'Bisync'],
+            originalType === 'bisync' ? 2 : task?.action === 'sync' ? 1 : 0);
+        group.add(name);
+        group.add(type);
+
+        let taskSource = task?.source || task?.path1 || '';
+        let taskTargets = task?.destinations || (task?.path2 ? [task.path2] : []);
+        const direction = this._choice('Direction', ['Local → remote (upload)', 'Remote → local (download)',
+            'Remote → remote', 'Local → local'], ['upload', 'download', 'remote', 'local'].indexOf(task?.direction ||
+            inferDirection(taskSource, taskTargets[0])));
+        const source = this._entry('Source folder', taskSource);
+        const destinations = new Gtk.TextView({wrap_mode: Gtk.WrapMode.NONE, monospace: true,
+            top_margin: 8, bottom_margin: 8, left_margin: 8, right_margin: 8});
+        destinations.buffer.set_text(taskTargets.join('\n'), -1);
+        const destinationScroll = new Gtk.ScrolledWindow({min_content_height: 90, child: destinations});
+        const destinationLabel = this._row('Destination folders · one per line', 'Runs sequentially in order', []);
+        const path1 = this._entry('Path 1', task?.path1 || taskSource);
+        const path2 = this._entry('Path 2', task?.path2 || taskTargets[0] || '');
+        const modes = ['Path 1', 'Path 2', 'Newer', 'Older', 'Larger', 'Smaller'];
+        const modeValues = ['path1', 'path2', 'newer', 'older', 'larger', 'smaller'];
+        const mode = this._choice('Resync conflict preference', modes,
+            Math.max(0, modeValues.indexOf(task?.resyncMode || 'path1')));
+        mode.subtitle = 'Only used when you choose Resync. Existing Bisync runs use their saved baseline.';
+        for (const row of [direction, source, destinationLabel, destinationScroll, path1, path2, mode])
+            group.add(row);
+
         const schedule = task?.schedule;
         const frequency = this._choice('Automatic schedule', ['Off', 'Daily', 'Weekly'],
             schedule?.frequency === 'daily' ? 1 : schedule?.frequency === 'weekly' ? 2 : 0);
-        frequency.subtitle = 'Runs at local time; a missed run is caught up when the user session returns. Scheduled sync can delete destination-only files.';
+        frequency.subtitle = 'Scheduled Copy and Sync start automatically. Scheduled Bisync performs normal runs; create its baseline with Resync first.';
         const time = this._entry('Time (24-hour local time, HH:MM)', schedule?.time || '09:00');
         const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
         const weekday = this._choice('Day of week', weekdays,
             Math.max(0, weekdays.findIndex(day => day.toLowerCase() === schedule?.weekday)));
-        for (const row of [name, action, direction, source, frequency, time, weekday])
+        for (const row of [frequency, time, weekday])
             group.add(row);
-        time.visible = frequency.selected !== 0;
-        weekday.visible = frequency.selected === 2;
-        frequency.connect('notify::selected', () => {
+
+        const updateVisibility = () => {
+            const isBisync = type.selected === 2;
+            for (const widget of [direction, source, destinationLabel, destinationScroll])
+                widget.visible = !isBisync;
+            for (const widget of [path1, path2, mode])
+                widget.visible = isBisync;
             time.visible = frequency.selected !== 0;
             weekday.visible = frequency.selected === 2;
-        });
-        const destinations = new Gtk.TextView({wrap_mode: Gtk.WrapMode.NONE, monospace: true,
-            top_margin: 8, bottom_margin: 8, left_margin: 8, right_margin: 8});
-        destinations.buffer.set_text((task?.destinations || []).join('\n'), -1);
-        const scroll = new Gtk.ScrolledWindow({min_content_height: 100, child: destinations});
-        group.add(this._row('Destinations · one per line', 'Explicit remote:path or local folder', []));
-        group.add(scroll);
+        };
+        type.connect('notify::selected', updateVisibility);
+        frequency.connect('notify::selected', updateVisibility);
+        updateVisibility();
+
         const commandInfo = commandButton(() => '', () => this._copyCommand(commandInfo));
-        const updateTaskCommand = () => {
+        const getDestinations = () => {
             const buffer = destinations.buffer;
-            const targets = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), false)
+            return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), false)
                 .split('\n').map(line => line.trim()).filter(Boolean);
-            const sourceText = commandArg(source.text, 'source');
-            const targetText = commandArg(targets[0], 'destination');
-            const args = ['rclone', action.selected === 1 ? 'sync' : 'copy', sourceText,
-                targetText, '--transfers', '8', '--checkers', '16', '--stats', '1s',
-                '--stats-one-line', '--rc', '--rc-addr', '127.0.0.1:<allocated port>'];
-            let preview = args.join(' ');
-            if (targets.length > 1)
-                preview += `\n(+ ${targets.length - 1} more destination${targets.length === 2 ? '' : 's'}, run sequentially)`;
+        };
+        const updateCommand = () => {
+            let preview;
+            if (type.selected === 2) {
+                const base = `rclone bisync ${commandArg(path1.text, 'path1')} ${commandArg(path2.text, 'path2')} --transfers 8 --checkers 16 --stats 1s --stats-one-line --rc --rc-addr 127.0.0.1:<allocated port>`;
+                preview = `${base}\nResync adds --resync --resync-mode ${modeValues[mode.selected]}.`;
+            } else {
+                const targets = getDestinations();
+                const args = ['rclone', type.selected === 1 ? 'sync' : 'copy',
+                    commandArg(source.text, 'source'), commandArg(targets[0], 'destination'),
+                    '--transfers', '8', '--checkers', '16', '--stats', '1s', '--stats-one-line',
+                    '--rc', '--rc-addr', '127.0.0.1:<allocated port>'];
+                preview = args.join(' ');
+                if (targets.length > 1)
+                    preview += `\n(+ ${targets.length - 1} more destination${targets.length === 2 ? '' : 's'}, run sequentially)`;
+            }
             commandInfo.set_tooltip_text(preview);
         };
-        action.connect('notify::selected', updateTaskCommand);
-        source.connect('notify::text', updateTaskCommand);
-        destinations.buffer.connect('changed', updateTaskCommand);
-        updateTaskCommand();
-        group.add(this._row('Save definition', 'This does not start a transfer', [
-            commandInfo,
-            this._button('Save', () => {
+        for (const widget of [source, path1, path2])
+            widget.connect('notify::text', updateCommand);
+        destinations.buffer.connect('changed', updateCommand);
+        for (const widget of [type, mode])
+            widget.connect('notify::selected', updateCommand);
+        let previousType = type.selected;
+        type.connect('notify::selected', () => {
+            if (type.selected === previousType)
+                return;
+            if (type.selected === 2) {
+                path1.text = source.text;
+                path2.text = getDestinations()[0] || '';
+            } else {
+                source.text = path1.text;
                 const buffer = destinations.buffer;
-                const lines = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), false)
-                    .split('\n').map(line => line.trim()).filter(Boolean);
-                this._perform('save-task', JSON.stringify({id: task?.id, name: name.text,
-                    action: action.selected === 1 ? 'sync' : 'copy',
-                    direction: direction.selected === 1 ? 'download' : 'upload',
-                    source: source.text, destinations: lines,
+                buffer.set_text(path2.text, -1);
+                direction.selected = ['upload', 'download', 'remote', 'local'].indexOf(
+                    inferDirection(path1.text, path2.text));
+            }
+            previousType = type.selected;
+            updateVisibility();
+            updateCommand();
+        });
+        updateCommand();
+
+        const schedulePayload = () => frequency.selected === 0 ? null : {
+            frequency: frequency.selected === 1 ? 'daily' : 'weekly',
+            time: time.text.trim(),
+            ...(frequency.selected === 2 ? {weekday: weekdays[weekday.selected].toLowerCase()} : {}),
+        };
+        const save = () => {
+            const isBisync = type.selected === 2;
+            const targetType = isBisync ? 'bisync' : 'task';
+            let payload;
+            if (isBisync) {
+                if (originalType === 'task' && getDestinations().length !== 1) {
+                    this._notice('Convert to Bisync requires exactly one destination');
+                    return;
+                }
+                payload = {id: task?.id, name: name.text,
+                    path1: path1.text || source.text, path2: path2.text || getDestinations()[0] || '',
+                    resyncMode: modeValues[mode.selected], schedule: schedulePayload()};
+            } else {
+                payload = {id: task?.id, name: name.text,
+                    action: type.selected === 1 ? 'sync' : 'copy',
+                    direction: ['upload', 'download', 'remote', 'local'][direction.selected],
+                    source: source.text, destinations: getDestinations(), schedule: schedulePayload()};
+            }
+            if (originalType && originalType !== targetType) {
+                payload.from = originalType;
+                payload.to = targetType;
+                this._perform('convert-task', JSON.stringify(payload));
+            } else {
+                this._perform(targetType === 'bisync' ? 'save-bisync' : 'save-task', JSON.stringify(payload));
+            }
+        };
+        group.add(this._row(type.selected === 2 ? 'Bisync safety' : 'Save definition',
+            'Saving does not start a transfer. Deletions and changes propagate both ways in Bisync; back up important files before the first Resync.', [
+                commandInfo,
+                this._button('Save', save),
+                this._button('Cancel', () => {
+                    this._taskPage.remove(group);
+                    this._taskEditor = null;
+                }),
+            ]));
+    }
+
+    _pipelineForm(pipeline = null) {
+        if (this._pipelineEditor)
+            this._taskPage.remove(this._pipelineEditor);
+        let definitions;
+        try {
+            definitions = this._call('definitions');
+        } catch (error) {
+            this._notice(error.message);
+            return;
+        }
+        const candidates = [
+            ...(definitions.tasks || []).map(item => ({type: 'task', id: item.id, name: item.name})),
+            ...(definitions.bisyncs || []).map(item => ({type: 'bisync', id: item.id, name: item.name})),
+        ];
+        const group = new Adw.PreferencesGroup({title: pipeline ? 'Edit pipeline' : 'Add pipeline',
+            description: 'Pipeline steps run in order and stop on the first failure. Turn off individual schedules for every included step.'});
+        this._taskPage.add(group);
+        this._pipelineEditor = group;
+        const name = this._entry('Pipeline name', pipeline?.name || '');
+        group.add(name);
+        const stepBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 6});
+        group.add(stepBox);
+        const steps = (pipeline?.steps || []).map(step => ({type: step.type, id: step.id}));
+        const renderSteps = () => {
+            let child = stepBox.get_first_child();
+            while (child) {
+                const next = child.get_next_sibling();
+                stepBox.remove(child);
+                child = next;
+            }
+            steps.forEach((step, index) => {
+                const row = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 6});
+                const choices = candidates.map(candidate => `${candidate.type === 'bisync' ? 'Bisync' : 'Copy / Sync'} · ${candidate.name}`);
+                const selector = new Gtk.DropDown({model: Gtk.StringList.new(choices), hexpand: true});
+                const selected = candidates.findIndex(candidate => candidate.type === step.type && candidate.id === step.id);
+                selector.selected = selected >= 0 ? selected : 0;
+                selector.connect('notify::selected', () => {
+                    const candidate = candidates[selector.selected];
+                    if (candidate)
+                        steps[index] = {type: candidate.type, id: candidate.id};
+                });
+                const up = this._button('↑', () => {
+                    if (index > 0) {
+                        [steps[index - 1], steps[index]] = [steps[index], steps[index - 1]];
+                        renderSteps();
+                    }
+                });
+                const down = this._button('↓', () => {
+                    if (index < steps.length - 1) {
+                        [steps[index + 1], steps[index]] = [steps[index], steps[index + 1]];
+                        renderSteps();
+                    }
+                });
+                const remove = this._button('Remove', () => {
+                    steps.splice(index, 1);
+                    renderSteps();
+                }, true);
+                up.sensitive = index > 0;
+                down.sensitive = index < steps.length - 1;
+                row.append(selector);
+                row.append(up);
+                row.append(down);
+                row.append(remove);
+                stepBox.append(row);
+            });
+        };
+        renderSteps();
+        group.add(this._row('Pipeline steps', 'Choose any saved Copy, Sync, or Bisync task', [
+            this._button('Add step', () => {
+                if (!candidates.length) {
+                    this._notice('Add a Copy, Sync, or Bisync task first');
+                    return;
+                }
+                steps.push({type: candidates[0].type, id: candidates[0].id});
+                renderSteps();
+            }),
+        ]));
+        const schedule = pipeline?.schedule;
+        const frequency = this._choice('Automatic schedule', ['Off', 'Daily', 'Weekly'],
+            schedule?.frequency === 'daily' ? 1 : schedule?.frequency === 'weekly' ? 2 : 0);
+        const time = this._entry('Time (24-hour local time, HH:MM)', schedule?.time || '09:00');
+        const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+        const weekday = this._choice('Day of week', weekdays,
+            Math.max(0, weekdays.findIndex(day => day.toLowerCase() === schedule?.weekday)));
+        group.add(frequency);
+        group.add(time);
+        group.add(weekday);
+        const updateVisibility = () => {
+            time.visible = frequency.selected !== 0;
+            weekday.visible = frequency.selected === 2;
+        };
+        frequency.connect('notify::selected', updateVisibility);
+        updateVisibility();
+        group.add(this._row('Save pipeline', 'This stores the sequence; it does not start it', [
+            this._button('Save', () => {
+                const payload = {id: pipeline?.id, name: name.text, steps,
                     schedule: frequency.selected === 0 ? null : {
                         frequency: frequency.selected === 1 ? 'daily' : 'weekly',
                         time: time.text.trim(),
                         ...(frequency.selected === 2 ? {weekday: weekdays[weekday.selected].toLowerCase()} : {}),
-                    }}));
+                    }};
+                this._perform('save-pipeline', JSON.stringify(payload));
             }),
             this._button('Cancel', () => {
                 this._taskPage.remove(group);
-                this._taskEditor = null;
-            }),
-        ]));
-    }
-
-    _bisyncForm(item = null) {
-        if (this._bisyncEditor)
-            this._taskPage.remove(this._bisyncEditor);
-        const group = new Adw.PreferencesGroup({title: item ? 'Edit Bisync pair' : 'Add Bisync pair',
-            description: 'Both base folders must already exist. Save does not start a transfer; schedule normal runs or use Resync explicitly to create the initial baseline.'});
-        this._taskPage.add(group);
-        this._bisyncEditor = group;
-        const name = this._entry('Display name', item?.name || '');
-        const path1 = this._entry('Path 1 (absolute local folder or remote:path)', item?.path1 || '');
-        const path2 = this._entry('Path 2 (absolute local folder or remote:path)', item?.path2 || '');
-        const modes = ['Path 1', 'Path 2', 'Newer', 'Older', 'Larger', 'Smaller'];
-        const modeValues = ['path1', 'path2', 'newer', 'older', 'larger', 'smaller'];
-        const mode = this._choice('Resync conflict preference', modes,
-            Math.max(0, modeValues.indexOf(item?.resyncMode || 'path1')));
-        mode.subtitle = 'Only applies to Resync. Existing bisync runs use the saved baseline.';
-        const schedule = item?.schedule;
-        const frequency = this._choice('Automatic schedule', ['Off', 'Daily', 'Weekly'],
-            schedule?.frequency === 'daily' ? 1 : schedule?.frequency === 'weekly' ? 2 : 0);
-        frequency.subtitle = 'Create the baseline with Resync before the first scheduled run. The timer runs normal Bisync only; Resync is always manual. Changes and deletions propagate both ways.';
-        const time = this._entry('Time (24-hour local time, HH:MM)', schedule?.time || '09:00');
-        const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-        const weekday = this._choice('Day of week', weekdays,
-            Math.max(0, weekdays.findIndex(day => day.toLowerCase() === schedule?.weekday)));
-        for (const row of [name, path1, path2, mode, frequency, time, weekday])
-            group.add(row);
-        time.visible = frequency.selected !== 0;
-        weekday.visible = frequency.selected === 2;
-        frequency.connect('notify::selected', () => {
-            time.visible = frequency.selected !== 0;
-            weekday.visible = frequency.selected === 2;
-        });
-        const commandInfo = commandButton(() => '', () => this._copyCommand(commandInfo));
-        const updateBisyncCommand = () => {
-            const base = `rclone bisync ${commandArg(path1.text, 'path1')} ${commandArg(path2.text, 'path2')} --transfers 8 --checkers 16 --stats 1s --stats-one-line --rc --rc-addr 127.0.0.1:<allocated port>`;
-            commandInfo.set_tooltip_text(`${base}\nResync adds --resync --resync-mode ${modeValues[mode.selected]}.`);
-        };
-        for (const entry of [path1, path2])
-            entry.connect('notify::text', updateBisyncCommand);
-        mode.connect('notify::selected', updateBisyncCommand);
-        updateBisyncCommand();
-        group.add(this._row('Bisync safety',
-            'Regular runs propagate changes and deletions both ways. Resync can overwrite same-named files according to the selected preference. Back up important data first.', []));
-        group.add(this._row('Save definition', 'This does not change either folder', [
-            commandInfo,
-            this._button('Save', () => this._perform('save-bisync', JSON.stringify({
-                id: item?.id,
-                name: name.text,
-                path1: path1.text,
-                path2: path2.text,
-                resyncMode: modeValues[mode.selected],
-                schedule: frequency.selected === 0 ? null : {
-                    frequency: frequency.selected === 1 ? 'daily' : 'weekly',
-                    time: time.text.trim(),
-                    ...(frequency.selected === 2 ? {weekday: weekdays[weekday.selected].toLowerCase()} : {}),
-                },
-            }))),
-            this._button('Cancel', () => {
-                this._taskPage.remove(group);
-                this._bisyncEditor = null;
+                this._pipelineEditor = null;
             }),
         ]));
     }

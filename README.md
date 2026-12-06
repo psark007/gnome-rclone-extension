@@ -37,14 +37,21 @@ delete cache files directly: pending uploads may be the only copy. The
 extension never deletes cache files when removing definitions or disabling it.
 Cache changes take effect on the next mount.
 
-### Copy and sync tasks
+### Copy, sync, and Bisync tasks
 
-Create tasks in **Preferences** with explicit `remote:path` values. Tasks can
+Create tasks in **Preferences** with explicit local paths and `remote:path`
+values. Copy and Sync support local-to-remote uploads, remote-to-local
+downloads, remote-to-remote transfers, and local-to-local transfers. Tasks can
 run on demand or on a daily/weekly local-time schedule. Different tasks may run
 at once, but each task can run only once at a time. Multiple destinations in a
 task run sequentially; a failed destination stops the task. Single-destination
 tasks can run in reverse. **Run**, **Reverse**, and **Stop** require
 confirmation.
+
+Change a saved one-destination Copy or Sync entry into Bisync, or change a
+Bisync entry back into Copy or Sync, using its **Type** setting. The same name,
+schedule, and history stay with the entry. A task used by a pipeline must first
+be removed from that pipeline before changing its type.
 
 Sync can delete destination-only files, including local files when downloading
 or reversing an upload. Check paths before confirming.
@@ -62,11 +69,22 @@ not erase the previous result. Existing single-run state appears as one
 historical result until newer runs replace it. If a service exits unexpectedly,
 its end time is unknown and the UI labels the recorded start time accordingly.
 
-### Bisync pairs
+### Pipelines
 
-Bisync pairs appear in the **Tasks** tab. Both folders must exist, must not
-overlap each other, and should not overlap other transfers. Bisync propagates
-changes and deletions in both directions.
+Create a pipeline in **Preferences → Tasks** by choosing saved Copy, Sync, and
+Bisync entries in run order. A pipeline waits for each step to finish and stops
+at the first failure. It can run on demand or on a daily/weekly schedule. Turn
+off each step's individual schedule before adding it to a scheduled pipeline.
+Resync each Bisync step once before its first pipeline run. Confirming a
+pipeline explains that Sync can delete destination-only files and Bisync
+propagates changes both ways. A task used by a pipeline cannot be removed or
+converted until you remove it from the pipeline.
+
+### Bisync tasks
+
+Bisync tasks appear alongside Copy and Sync in the **Tasks** tab. Both folders
+must exist, must not overlap each other, and should not overlap other
+transfers. Bisync propagates changes and deletions in both directions.
 
 Use **Resync** for initial setup or recovery. Normal **Run** uses the saved
 baseline. Both actions require confirmation. Resync can replace conflicting
@@ -87,10 +105,11 @@ cache directory; removing a pair definition does not remove its baseline.
 
 The panel indicator shows counts such as `2M 1T`; zero values are omitted. Its
 icon switches to transfer arrows while a transfer runs. Mounts and Tasks have
-separate popup tabs, with Bisync pairs listed under Tasks.
+separate popup tabs, with all transfer types and pipelines listed under Tasks.
 
 Drag the handle beside a saved entry in Preferences to change the order of
-mounts, copy/sync tasks, or Bisync pairs. The panel follows that order.
+mounts or transfer tasks. Copy, Sync, and Bisync share one order in Preferences
+and the panel.
 
 Mounts, tasks, and Bisync runs use transient `systemd --user` services.
 Disabling the extension does not stop them. Stop active work and unmount
@@ -160,9 +179,9 @@ journalctl --user -u 'gnome-rclone-*'
 
 There is no built-in import/export button. Choose a data directory in
 **Preferences → Settings → Data directory**; definitions are stored there as
-`mounts.json`, `tasks.json`, and `bisyncs.json`. Stop active mounts, tasks, and
-Bisync runs before copying these files. Do not copy `.state` unless you also
-want run history.
+`mounts.json`, `tasks.json`, `bisyncs.json`, `pipelines.json`, and
+`task-order.json`. Stop active mounts, tasks, and Bisync runs before copying
+these files. Do not copy `.state` unless you also want run history.
 
 Update device-specific absolute local paths for mountpoints, task sources and
 destinations, Bisync folders, and mount `cacheDir` values. Mountpoints must
