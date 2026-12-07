@@ -49,20 +49,49 @@ function bytes(value) {
     return `${Math.round(number)} B`;
 }
 
+function transferProgress(stats) {
+    if (!stats)
+        return ['Progress unavailable', 'Speed unavailable · check log'];
+
+    const transferred = Number(stats.bytes) || 0;
+    const total = Number(stats.totalBytes);
+    let progressLine;
+    if (Number.isFinite(total) && total > 0) {
+        const percent = Math.max(0, Math.min(100, Math.floor(transferred * 100 / total)));
+        const filled = Math.floor(percent / 10);
+        const bar = '▰'.repeat(filled) + '▱'.repeat(10 - filled);
+        progressLine = `${bar} ${percent}% · ${bytes(transferred)} / ${bytes(total)}`;
+    } else {
+        progressLine = `Transferred ${bytes(transferred)} · total unavailable`;
+    }
+
+    const details = [`Speed ${bytes(stats.speed)}/s · ${stats.errors ?? 0} errors`];
+    if (stats.eta !== null && stats.eta !== undefined && Number.isFinite(Number(stats.eta)) && Number(stats.eta) >= 0) {
+        let seconds = Math.floor(Number(stats.eta));
+        const hours = Math.floor(seconds / 3600);
+        seconds %= 3600;
+        const minutes = Math.floor(seconds / 60);
+        seconds %= 60;
+        const eta = hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m ${seconds}s` : `${seconds}s`;
+        details[0] += ` · ETA ${eta}`;
+    }
+    return [progressLine, ...details];
+}
+
 function recentRun(entry, prefix) {
     const outcome = {Completed: 'Succeeded', Failed: 'Failed', Stopped: 'Stopped',
         Interrupted: 'Interrupted'}[entry.status] || entry.status;
     const time = entry.finishedAt || entry.startedAt;
     const date = time ? new Date(time) : null;
     const when = date && !Number.isNaN(date.getTime())
-        ? date.toLocaleString(undefined, {year: '2-digit', month: 'numeric', day: 'numeric',
+        ? date.toLocaleString(undefined, {month: 'short', day: 'numeric',
             hour: 'numeric', minute: '2-digit'})
         : 'time unavailable';
     const reason = entry.status === 'Failed' && entry.exitCode !== null && entry.exitCode !== undefined
         ? ` (exit ${entry.exitCode})` : entry.status === 'Failed' && entry.failure
             ? ` (${entry.failure})` : '';
     const summary = `${prefix}: ${outcome}${reason} · ${entry.status === 'Interrupted' && !entry.finishedAt
-        ? `started ${when}; end unknown` : when}`;
+        ? `started ${when}` : when}`;
     const info = [];
     if (entry.startedAt && entry.finishedAt) {
         const seconds = Math.round((Date.parse(entry.finishedAt) - Date.parse(entry.startedAt)) / 1000);
@@ -443,11 +472,10 @@ class Indicator extends PanelMenu.Button {
                     const history = task.history || [];
                     if (task.running) {
                         const index = task.destination ? ` ${task.destination}/${task.total}` : '';
-                        const progress = task.stats
-                            ? `${bytes(task.stats.bytes)} / ${bytes(task.stats.totalBytes)} · ${bytes(task.stats.speed)}/s · ${task.stats.errors ?? '?'} errors`
-                            : 'Progress unavailable';
                         details.push(task.status === 'Starting' ? 'Starting transfer…'
-                            : `Copy/sync destination${index || ' ?'} · ${progress}`);
+                            : `Copy/sync destination${index || ' ?'}`);
+                        if (task.status !== 'Starting')
+                            details.push(...transferProgress(task.stats));
                         const stopping = this._pending?.action === 'stop' && this._pending.id === task.id;
                         if (stopping)
                             details[0] = 'Stop this transfer? Incomplete files may remain.';
@@ -504,10 +532,9 @@ class Indicator extends PanelMenu.Button {
                     }
                     const history = item.history || [];
                     if (item.running) {
-                        const progress = item.stats
-                            ? `${bytes(item.stats.bytes)} / ${bytes(item.stats.totalBytes)} · ${bytes(item.stats.speed)}/s · ${item.stats.errors ?? '?'} errors`
-                            : 'Progress unavailable';
-                        details.push(item.status === 'Starting' ? 'Starting Bisync…' : `Running · ${progress}`);
+                        details.push(item.status === 'Starting' ? 'Starting Bisync…' : 'Bisync running');
+                        if (item.status !== 'Starting')
+                            details.push(...transferProgress(item.stats));
                         const stopping = this._pending?.action === 'stop-bisync' && this._pending.id === item.id;
                         if (stopping)
                             details.push('Confirm stopping; Bisync will receive a graceful interrupt.');
