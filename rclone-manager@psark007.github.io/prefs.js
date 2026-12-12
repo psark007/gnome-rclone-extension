@@ -122,6 +122,34 @@ export default class RclonePreferences extends ExtensionPreferences {
         }
     }
 
+    _focusEditor(page, widget) {
+        this._window.set_visible_page(page);
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            widget.grab_focus();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _closeEditors() {
+        const hadEditor = Boolean(this._mountEditor || this._mountCacheEditor ||
+            this._taskEditor || this._pipelineEditor);
+        for (const [page, editor] of [
+            [this._mountPage, this._mountEditor],
+            [this._mountPage, this._mountCacheEditor],
+            [this._taskPage, this._taskEditor],
+            [this._taskPage, this._pipelineEditor],
+        ]) {
+            if (page && editor)
+                page.remove(editor);
+        }
+        this._mountEditor = null;
+        this._mountCacheEditor = null;
+        this._taskEditor = null;
+        this._pipelineEditor = null;
+        if (hadEditor)
+            this._notice('Closed the previous unsaved editor');
+    }
+
     _button(label, callback, destructive = false) {
         const button = new Gtk.Button({label, valign: Gtk.Align.CENTER});
         if (destructive)
@@ -240,6 +268,10 @@ export default class RclonePreferences extends ExtensionPreferences {
     }
 
     _render() {
+        const visiblePage = this._window.get_visible_page();
+        const selectedSection = visiblePage === this._taskPage ? 'tasks'
+            : visiblePage === this._diagnosticsPage ? 'diagnostics'
+                : visiblePage === this._settingsPage ? 'settings' : 'mounts';
         if (this._mountPage)
             this._window.remove(this._mountPage);
         if (this._taskPage)
@@ -249,8 +281,9 @@ export default class RclonePreferences extends ExtensionPreferences {
         if (this._settingsPage)
             this._window.remove(this._settingsPage);
         this._mountEditor = null;
+        this._mountCacheEditor = null;
         this._taskEditor = null;
-        this._bisyncEditor = null;
+        this._pipelineEditor = null;
         this._reorderRows = new Map();
         this._mountPage = new Adw.PreferencesPage({title: 'Mounts', icon_name: 'folder-remote-symbolic'});
         this._taskPage = new Adw.PreferencesPage({title: 'Tasks', icon_name: 'document-send-symbolic'});
@@ -260,6 +293,8 @@ export default class RclonePreferences extends ExtensionPreferences {
         this._window.add(this._taskPage);
         this._window.add(this._diagnosticsPage);
         this._window.add(this._settingsPage);
+        this._window.set_visible_page({mounts: this._mountPage, tasks: this._taskPage,
+            diagnostics: this._diagnosticsPage, settings: this._settingsPage}[selectedSection]);
         const settingsGroup = new Adw.PreferencesGroup({title: 'Storage', description: 'Choose where mount, task, and Bisync definitions, state, logs, and cache are stored.'});
         const configDir = new Adw.EntryRow({title: 'Data directory', text: this._settings.get_string('config-dir')});
         configDir.connect('notify::text', () => {
@@ -422,8 +457,7 @@ export default class RclonePreferences extends ExtensionPreferences {
     }
 
     _mountForm(mount = null) {
-        if (this._mountEditor)
-            this._mountPage.remove(this._mountEditor);
+        this._closeEditors();
         const group = new Adw.PreferencesGroup({title: mount ? 'Edit mount' : 'Add mount',
             description: 'Editing requires an unmounted entry. Changes take effect on the next mount; nothing is interrupted.'});
         this._mountPage.add(group);
@@ -442,6 +476,7 @@ export default class RclonePreferences extends ExtensionPreferences {
                 ? 'Legacy: writes only; size/age/free-space inherit rclone defaults. Editing caching keeps the original rclone cache directory to protect pending uploads.'
                 : 'New mount: recommended settings. Cache storage is local disk, not RAM.'});
         this._mountPage.add(caching);
+        this._mountCacheEditor = caching;
         const mode = this._choice('Cache mode', ['Writes only', 'Reads and writes'], cache.mode === 'full' ? 1 : 0);
         mode.subtitle = 'Full caches downloaded data only as files are accessed; not the entire remote.';
         const noLimit = this._choice('Maximum cache size', ['No limit', 'Custom'], cache.maxSize === 'off' ? 0 : 1);
@@ -508,13 +543,14 @@ export default class RclonePreferences extends ExtensionPreferences {
                 this._mountPage.remove(group);
                 this._mountPage.remove(caching);
                 this._mountEditor = null;
+                this._mountCacheEditor = null;
             }),
         ]));
+        this._focusEditor(this._mountPage, label);
     }
 
     _taskForm(task = null) {
-        if (this._taskEditor)
-            this._taskPage.remove(this._taskEditor);
+        this._closeEditors();
         const originalType = task?._kind || (task?.path1 ? 'bisync' : null);
         const group = new Adw.PreferencesGroup({title: task ? 'Edit transfer' : 'Add transfer',
             description: 'Copy, Sync, and Bisync entries share one list and can run alone or as pipeline steps.'});
@@ -660,11 +696,11 @@ export default class RclonePreferences extends ExtensionPreferences {
                     this._taskEditor = null;
                 }),
             ]));
+        this._focusEditor(this._taskPage, name);
     }
 
     _pipelineForm(pipeline = null) {
-        if (this._pipelineEditor)
-            this._taskPage.remove(this._pipelineEditor);
+        this._closeEditors();
         let definitions;
         try {
             definitions = this._call('definitions');
@@ -770,5 +806,6 @@ export default class RclonePreferences extends ExtensionPreferences {
                 this._pipelineEditor = null;
             }),
         ]));
+        this._focusEditor(this._taskPage, name);
     }
 }

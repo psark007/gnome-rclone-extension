@@ -158,9 +158,15 @@ class Indicator extends PanelMenu.Button {
         this._menuOpen = isOpen;
         this._setRefreshInterval(isOpen ? 5 : 30);
         if (isOpen) {
-            if (this._renderedSignature !== this._currentRenderSignature())
+            if (this._busy)
+                this._deferRedrawUntilClose = true;
+            if (!this._deferRedrawUntilClose && this._renderedSignature !== this._currentRenderSignature())
                 this._draw();
             this._refresh();
+        } else if (this._deferRedrawUntilClose) {
+            this._deferRedrawUntilClose = false;
+            this._actionInFlight = null;
+            this._draw();
         }
     }
 
@@ -177,13 +183,226 @@ class Indicator extends PanelMenu.Button {
     }
 
     _currentRenderSignature() {
-        return JSON.stringify([this._data, this._waitMount, this._clearSamples,
+        const data = JSON.parse(JSON.stringify(this._data));
+        for (const mount of data.mounts || []) {
+            delete mount.stats;
+            delete mount.uploads;
+        }
+        for (const entry of [...(data.tasks || []), ...(data.bisyncs || [])])
+            delete entry.stats;
+        return JSON.stringify([data, this._waitMount, this._clearSamples,
             this._pending, this._message]);
     }
 
-    async _refresh() {
-        if (this._stopped || this._refreshing)
+    _mountStatsLine(mount) {
+        return mount.stats
+            ? `Mount transfer: ${bytes(mount.stats.speed)}/s · ${bytes(mount.stats.bytes)} · ${mount.stats.errors ?? '?'} errors`
+            : 'Mount transfer stats unavailable';
+    }
+
+    _mountUploadsLine(mount) {
+        const uploads = mount.uploads;
+        const status = uploads?.state === 'unknown' || !uploads
+            ? 'Uploads unknown (RC unavailable)'
+            : uploads.state === 'clear' ? 'Uploads: none reported; open/new writes still possible'
+                : `Uploads: ${uploads.queued} queued · ${uploads.uploading} uploading · ${uploads.failed} failed`;
+        return this._waitMount === mount.id ? `Waiting · ${status}` : status;
+    }
+
+    _liveLine(key, text) {
+        return {liveKey: key, text};
+    }
+
+    _actionRowKey(action, id) {
+        const family = ['mount', 'unmount', 'open'].includes(action) ? 'mount'
+            : action.includes('bisync') ? 'bisync'
+                : action.includes('pipeline') ? 'pipeline' : 'task';
+        return `${family}:${id}`;
+    }
+
+    _setActionFeedback(action, id, message, working = false) {
+        const row = this._actionRows.get(this._actionRowKey(action, id));
+        if (!row)
             return;
+        for (const {control, button} of row.buttons) {
+            if (!control.actionKey)
+                continue;
+            button.reactive = false;
+            button.can_focus = false;
+            button.opacity = 128;
+        }
+        const target = row.buttons.find(({control}) => control.actionKey === action);
+        if (target) {
+            if (!target.control.icon)
+                target.button.label = working ? 'Working…' : 'Started';
+            target.button.accessible_name = target.button.label;
+            target.button.reactive = false;
+            target.button.can_focus = false;
+        }
+        row.confirmationLabel.text = message;
+        row.confirmationLabel.visible = true;
+    }
+
+    _updateActionRow(action, id, message = '') {
+        const row = this._actionRows.get(this._actionRowKey(action, id));
+        if (!row)
+            return;
+        const entry = action === 'mount' || action === 'unmount' || action === 'open'
+            ? this._data.mounts.find(item => item.id === id)
+            : action.includes('bisync') ? (this._data.bisyncs || []).find(item => item.id === id)
+                : action.includes('pipeline') ? (this._data.pipelines || []).find(item => item.id === id)
+                    : this._data.tasks.find(item => item.id === id);
+        if (!entry)
+            return;
+        const isMount = ['mount', 'unmount', 'open'].includes(action);
+        const isBisync = action.includes('bisync');
+        const isPipeline = action.includes('pipeline');
+        if (isMount)
+            row.titleLabel.text = entry.mounted ? `${entry.label} · Mounted` : `${entry.label} · ${entry.status}`;
+        else if (isBisync)
+            row.titleLabel.text = `${entry.name} · BISYNC · ${entry.status}`;
+        else if (isPipeline)
+            row.titleLabel.text = `${entry.name} · PIPELINE · ${entry.status}`;
+        else
+            row.titleLabel.text = `${entry.name} · ${entry.action.toUpperCase()} · ${entry.status}`;
+
+        const liveKeys = isMount ? [`mount:${id}:stats`, `mount:${id}:uploads`]
+            : isBisync ? [`bisync:${id}:0`, `bisync:${id}:1`]
+                : !isPipeline ? [`task:${id}:0`, `task:${id}:1`] : [];
+        for (const key of liveKeys)
+            this._liveLabels.delete(key);
+        let lines = [];
+        if (isMount) {
+            if (entry.mounted) {
+                lines = [this._mountStatsLine(entry), this._mountUploadsLine(entry)];
+                this._liveLabels.set(`mount:${id}:stats`, row.runtimeLabels[0]);
+                this._liveLabels.set(`mount:${id}:uploads`, row.runtimeLabels[1]);
+            } else if (entry.status === 'Starting') {
+                lines = ['Starting mount…'];
+            }
+        } else if (isBisync && entry.running) {
+            lines = [entry.status === 'Starting' ? 'Starting Bisync…' : 'Bisync running'];
+            if (entry.status !== 'Starting') {
+                const progress = transferProgress(entry.stats);
+                lines.push(...progress);
+                this._liveLabels.set(`bisync:${id}:0`, row.runtimeLabels[1]);
+                this._liveLabels.set(`bisync:${id}:1`, row.runtimeLabels[2]);
+            }
+        } else if (!isPipeline && entry.running) {
+            const index = entry.destination ? ` ${entry.destination}/${entry.total}` : '';
+            lines = [entry.status === 'Starting' ? 'Starting transfer…'
+                : `Copy/sync destination${index || ' ?'}`];
+            if (entry.status !== 'Starting') {
+                lines.push(...transferProgress(entry.stats));
+                this._liveLabels.set(`task:${id}:0`, row.runtimeLabels[1]);
+                this._liveLabels.set(`task:${id}:1`, row.runtimeLabels[2]);
+            }
+        } else if (isPipeline && entry.running) {
+            lines = [entry.currentStepName
+                ? `Running step ${entry.step}/${entry.total} · ${entry.currentStepName}`
+                : `Running · step ${entry.step || 0}/${entry.total || entry.steps.length}`];
+        }
+        row.runtimeLabels.forEach((label, index) => {
+            label.visible = index < lines.length;
+            if (index < lines.length)
+                label.text = lines[index];
+        });
+        const history = entry.history || [];
+        const feedback = entry.running || (isMount && entry.mounted) ? ''
+            : history.length ? recentRun(history[0], 'Last').summary : message;
+        row.confirmationLabel.text = feedback;
+        row.confirmationLabel.visible = Boolean(feedback);
+
+        const visibleActions = isMount
+            ? new Set(entry.mounted ? ['open', 'unmount'] : ['mount'])
+            : isBisync ? new Set(entry.running ? ['stop-bisync'] : ['run-bisync', 'resync-bisync'])
+                : isPipeline ? new Set(entry.running ? ['stop-pipeline'] : ['run-pipeline'])
+                    : new Set(entry.running ? ['stop'] : ['run', 'reverse']);
+        for (const {control, button} of row.buttons) {
+            if (!control.actionKey)
+                continue;
+            const visible = visibleActions.has(control.actionKey);
+            button.visible = visible;
+            if (!visible)
+                continue;
+            const label = {
+                mount: entry.status === 'Starting' ? 'Starting…' : 'Mount',
+                open: 'Open in Files', unmount: 'Unmount',
+                stop: 'Stop', run: 'Run', reverse: 'Reverse',
+                'stop-bisync': 'Stop', 'run-bisync': 'Run', 'resync-bisync': 'Resync',
+                'stop-pipeline': 'Stop', 'run-pipeline': 'Run',
+            }[control.actionKey];
+            if (label && !control.icon)
+                button.label = label;
+            button.accessible_name = control.name || label || control.actionKey;
+            button.remove_style_class_name('rclone-button-primary');
+            button.remove_style_class_name('rclone-button-danger');
+            if (control.kind)
+                button.add_style_class_name(`rclone-button-${control.kind}`);
+            const enabled = control.enabled !== false && !this._busy;
+            button.reactive = enabled;
+            button.can_focus = enabled;
+            button.opacity = enabled ? 255 : 128;
+        }
+    }
+
+    _updateSnapshotRows(action = '', id = '', message = '') {
+        for (const mount of this._data.mounts || []) {
+            const isTarget = id === mount.id && ['mount', 'unmount', 'open'].includes(action);
+            this._updateActionRow(isTarget ? action : 'mount', mount.id, isTarget ? message : '');
+        }
+        for (const task of this._data.tasks || []) {
+            const isTarget = id === task.id && ['stop', 'run', 'reverse'].includes(action);
+            this._updateActionRow(isTarget ? action : 'run', task.id, isTarget ? message : '');
+        }
+        for (const item of this._data.bisyncs || []) {
+            const isTarget = id === item.id && action.includes('bisync');
+            this._updateActionRow(isTarget ? action : 'run-bisync', item.id, isTarget ? message : '');
+        }
+        for (const pipeline of this._data.pipelines || []) {
+            const isTarget = id === pipeline.id && action.includes('pipeline');
+            this._updateActionRow(isTarget ? action : 'run-pipeline', pipeline.id, isTarget ? message : '');
+        }
+    }
+
+    _updateLiveStats() {
+        for (const mount of this._data.mounts || []) {
+            if (!mount.mounted)
+                continue;
+            const stats = this._liveLabels.get(`mount:${mount.id}:stats`);
+            const uploads = this._liveLabels.get(`mount:${mount.id}:uploads`);
+            if (stats)
+                stats.text = this._mountStatsLine(mount);
+            if (uploads)
+                uploads.text = this._mountUploadsLine(mount);
+        }
+        for (const task of this._data.tasks || []) {
+            if (!task.running || task.status === 'Starting')
+                continue;
+            transferProgress(task.stats).forEach((line, index) => {
+                const label = this._liveLabels.get(`task:${task.id}:${index}`);
+                if (label)
+                    label.text = line;
+            });
+        }
+        for (const item of this._data.bisyncs || []) {
+            if (!item.running || item.status === 'Starting')
+                continue;
+            transferProgress(item.stats).forEach((line, index) => {
+                const label = this._liveLabels.get(`bisync:${item.id}:${index}`);
+                if (label)
+                    label.text = line;
+            });
+        }
+    }
+
+    async _refresh() {
+        if (this._stopped)
+            return;
+        if (this._refreshing) {
+            this._refreshAgain = true;
+            return;
+        }
         this._refreshing = true;
         try {
             const previousSignature = this._currentRenderSignature();
@@ -199,17 +418,42 @@ class Indicator extends PanelMenu.Button {
                     this._waitMount = null;
             }
             this._updateIndicator();
-            if (this._menuOpen && previousSignature !== this._currentRenderSignature())
-                this._draw();
+            this._updateTabLabels();
+            if (this._menuOpen) {
+                if (previousSignature !== this._currentRenderSignature()) {
+                    if (this._deferRedrawUntilClose && this._actionInFlight)
+                        this._updateSnapshotRows(this._actionInFlight.action, this._actionInFlight.id,
+                            this._actionInFlight.message);
+                    else if (this._deferRedrawUntilClose)
+                        this._updateLiveStats();
+                    else
+                        this._draw();
+                } else
+                    this._updateLiveStats();
+            }
         } catch (error) {
             if (!this._stopped) {
                 const previousSignature = this._currentRenderSignature();
                 this._message = `Status unavailable: ${error.message}`;
-                if (this._menuOpen && previousSignature !== this._currentRenderSignature())
-                    this._draw();
+                if (this._menuOpen) {
+                    if (previousSignature !== this._currentRenderSignature()) {
+                        if (this._deferRedrawUntilClose && this._actionInFlight)
+                            this._updateSnapshotRows(this._actionInFlight.action, this._actionInFlight.id,
+                                this._actionInFlight.message);
+                        else if (this._deferRedrawUntilClose)
+                            this._updateLiveStats();
+                        else
+                            this._draw();
+                    } else
+                        this._updateLiveStats();
+                }
             }
         } finally {
             this._refreshing = false;
+            if (this._refreshAgain && !this._stopped) {
+                this._refreshAgain = false;
+                this._refresh();
+            }
         }
     }
 
@@ -237,15 +481,38 @@ class Indicator extends PanelMenu.Button {
         this.accessible_name = `Rclone Manager: ${mounted} mounted, ${running} transfers running`;
     }
 
+    _updateTabLabels() {
+        if (!this._tabButtons)
+            return;
+        const mounts = this._data.mounts || [];
+        const tasks = this._data.tasks || [];
+        const bisyncs = this._data.bisyncs || [];
+        const mounted = mounts.filter(item => item.mounted).length;
+        const running = tasks.filter(item => item.running).length + bisyncs.filter(item => item.running).length;
+        this._tabButtons.get('mounts').label = `Mounts · ${mounted}/${mounts.length}`;
+        this._tabButtons.get('tasks').label = `Tasks · ${tasks.length + bisyncs.length}${running ? ` (${running} running)` : ''}`;
+    }
+
     async _action(action, id) {
         if (this._busy)
             return;
+        this._deferRedrawUntilClose = this._menuOpen;
+        this._actionInFlight = this._menuOpen ? {action, id, message: 'Working…'} : null;
         this._busy = true;
+        for (const row of this._actionRows.values()) {
+            for (const {control, button} of row.buttons) {
+                if (!control.actionKey)
+                    continue;
+                button.reactive = false;
+                button.can_focus = false;
+                button.opacity = 128;
+            }
+        }
         if (action === 'unmount')
             this._waitMount = null;
         this._pending = null;
         this._message = 'Working…';
-        this._draw();
+        this._setActionFeedback(action, id, 'Working…', true);
         try {
             const result = await backend(this._backend, '--config-dir', this._settings.get_string('config-dir'), action, id);
             if (this._stopped)
@@ -258,7 +525,24 @@ class Indicator extends PanelMenu.Button {
         }
         this._busy = false;
         await this._refresh();
-        if (!this._stopped)
+        const activeRowKey = this._actionRowKey(action, id);
+        for (const [rowKey, row] of this._actionRows) {
+            if (rowKey === activeRowKey)
+                continue;
+            for (const {control, button} of row.buttons) {
+                if (!control.actionKey)
+                    continue;
+                const enabled = control.enabled !== false;
+                button.reactive = enabled;
+                button.can_focus = enabled;
+                button.opacity = enabled ? 255 : 128;
+            }
+        }
+        if (!this._stopped && this._menuOpen && this._deferRedrawUntilClose) {
+            this._actionInFlight = {action, id, message: this._message || 'Done'};
+            this._updateSnapshotRows(action, id, this._message || 'Done');
+        }
+        else if (!this._stopped)
             this._draw();
     }
 
@@ -274,7 +558,7 @@ class Indicator extends PanelMenu.Button {
             this.menu.addMenuItem(item);
     }
 
-    _row(title, subtitle, controls, parent = null) {
+    _row(title, subtitle, controls, parent = null, key = null) {
         // PopupMenu.removeAll() destroys its menu item actors. Never cache or
         // reparent row actors across a redraw: mutating a destroyed St.Label
         // from a later refresh crashes GNOME Shell (and affects both mounts
@@ -289,15 +573,30 @@ class Indicator extends PanelMenu.Button {
         titleLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
         text.add_child(titleLabel);
         for (const line of Array.isArray(subtitle) ? subtitle : subtitle ? [subtitle] : []) {
-            const subtitleLabel = new St.Label({text: line, x_expand: true, style_class: 'dim-label'});
+            const subtitleLabel = new St.Label({text: typeof line === 'string' ? line : line.text,
+                x_expand: true, style_class: 'dim-label'});
             subtitleLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
             text.add_child(subtitleLabel);
+            if (line?.liveKey)
+                this._liveLabels.set(line.liveKey, subtitleLabel);
         }
+        const runtimeLabels = Array.from({length: 4}, () => {
+            const label = new St.Label({text: '', x_expand: true, visible: false, style_class: 'dim-label'});
+            label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            text.add_child(label);
+            return label;
+        });
+        const confirmationLabel = new St.Label({text: '', x_expand: true, visible: false,
+            style_class: 'dim-label'});
+        confirmationLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        text.add_child(confirmationLabel);
         row.add_child(text);
+        const rowButtons = [];
         for (const control of controls) {
             const button = new St.Button({
                 style_class: `rclone-row-button${control.icon ? ' rclone-icon-button' : ''}${control.kind ? ` rclone-button-${control.kind}` : ''}`,
                 ...(control.icon ? {} : {label: control.label}),
+                visible: control.visible !== false,
                 reactive: control.enabled !== false && !this._busy,
                 can_focus: control.enabled !== false && !this._busy,
                 accessible_name: control.name || control.label,
@@ -316,7 +615,11 @@ class Indicator extends PanelMenu.Button {
             else
                 button.opacity = 128;
             row.add_child(button);
+            rowButtons.push({control, button});
         }
+        if (key && rowButtons.some(({control}) => control.actionKey))
+            this._actionRows.set(key, {row, text, titleLabel, confirmationLabel,
+                runtimeLabels, buttons: rowButtons});
         if (parent) {
             parent.add_child(row);
         } else if (!parent) {
@@ -327,6 +630,7 @@ class Indicator extends PanelMenu.Button {
 
     _tabs(mounts, tasks, bisyncs) {
         const row = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        this._tabButtons = new Map();
         const mounted = mounts.filter(mount => mount.mounted).length;
         const totalTasks = tasks.length + bisyncs.length;
         const running = tasks.filter(task => task.running).length + bisyncs.filter(item => item.running).length;
@@ -352,6 +656,7 @@ class Indicator extends PanelMenu.Button {
                 this._message = '';
                 this._draw();
             });
+            this._tabButtons.set(tab, button);
             row.add_child(button);
         }
         this.menu.addMenuItem(row);
@@ -363,7 +668,48 @@ class Indicator extends PanelMenu.Button {
         } else {
             this._pending = {action, id};
             this._message = '';
-            this._draw();
+            const row = this._actionRows.get(this._actionRowKey(action, id));
+            const family = action.includes('bisync') ? 'bisync'
+                : action.includes('pipeline') ? 'pipeline' : 'task';
+            const entry = family === 'task' ? this._data.tasks.find(item => item.id === id)
+                : family === 'bisync' ? (this._data.bisyncs || []).find(item => item.id === id)
+                    : (this._data.pipelines || []).find(item => item.id === id);
+            const buttonData = row?.buttons.find(({control}) => control.actionKey === action);
+            if (!row || !entry || !buttonData) {
+                this._draw();
+                return;
+            }
+            let confirmLabel = 'Confirm';
+            if (action === 'run')
+                confirmLabel = `Confirm ${entry.action.toUpperCase()}`;
+            else if (action === 'reverse')
+                confirmLabel = entry.action === 'sync' ? 'Confirm Reverse Sync' : 'Confirm Reverse';
+            else if (action === 'resync-bisync')
+                confirmLabel = 'Confirm Resync';
+            else if (action === 'run-bisync' || action === 'run-pipeline')
+                confirmLabel = 'Confirm Run';
+            else if (action.startsWith('stop-') || action === 'stop')
+                confirmLabel = 'Confirm Stop';
+            buttonData.button.label = confirmLabel;
+            buttonData.button.accessible_name = buttonData.button.label;
+            if ((action === 'reverse' && entry.action === 'sync') || action === 'resync-bisync')
+                buttonData.button.add_style_class_name('rclone-button-danger');
+            const warnings = {
+                run: entry.action === 'sync'
+                    ? 'Sync can delete destination-only files. Confirm to proceed.'
+                    : 'Confirm this manual copy.',
+                reverse: entry.action === 'sync'
+                    ? 'Reverse Sync swaps source and destination; it can delete files at the new destination. Confirm to proceed.'
+                    : 'Reverse swaps source and destination for this run.',
+                stop: 'Stop this transfer? Incomplete files may remain.',
+                'run-bisync': 'Bisync needs a saved baseline and propagates changes and deletions both ways. Use Resync for first setup. Confirm to proceed.',
+                'resync-bisync': `Resync resets the baseline and may restore deleted files; ${entry.resyncMode} is preferred for conflicts. Review both folders before confirming.`,
+                'stop-bisync': 'Confirm stopping; Bisync will receive a graceful interrupt.',
+                'run-pipeline': 'This runs the listed tasks in order and stops at the first failure. Sync can delete destination-only files; Bisync changes propagate both ways. Confirm to proceed.',
+                'stop-pipeline': 'Confirm stopping the pipeline and its current task.',
+            };
+            row.confirmationLabel.text = warnings[action] || 'Confirm this action.';
+            row.confirmationLabel.visible = true;
         }
     }
 
@@ -380,8 +726,12 @@ class Indicator extends PanelMenu.Button {
             return;
         if (this._contentScrollView && this._contentScrollTab)
             this._scrollPositions[this._contentScrollTab] = this._contentScrollView.vadjustment.value;
-        this.menu.removeAll();
+        this._contentScrollView = null;
+        this._contentScrollTab = null;
         this._contentScrollList = null;
+        this._liveLabels = new Map();
+        this._actionRows = new Map();
+        this.menu.removeAll();
         this.menu.actor.set_width(MENU_WIDTH);
         const {mounts, tasks, bisyncs = [], pipelines = []} = this._data;
         this._tabs(mounts, tasks, bisyncs);
@@ -399,7 +749,8 @@ class Indicator extends PanelMenu.Button {
         this._contentScrollView = scrollView;
         this._contentScrollTab = scrollTab;
         adjustment.connect('notify::value', () => {
-            this._scrollPositions[scrollTab] = adjustment.value;
+            if (this._contentScrollView === scrollView)
+                this._scrollPositions[scrollTab] = adjustment.value;
         });
         const savedPosition = this._scrollPositions[scrollTab] || 0;
         GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
@@ -416,38 +767,33 @@ class Indicator extends PanelMenu.Button {
                 this._item('No entries · add one in Preferences', null, false, scrollList);
             for (const mount of mounts) {
                 let details = mount.mounted
-                    ? mount.stats
-                        ? `Mount transfer: ${bytes(mount.stats.speed)}/s · ${bytes(mount.stats.bytes)} · ${mount.stats.errors ?? '?'} errors`
-                        : 'Mount transfer stats unavailable'
+                    ? this._liveLine(`mount:${mount.id}:stats`, this._mountStatsLine(mount))
                     : mount.status === 'Starting' ? 'Starting…' : null;
                 if (mount.mounted) {
-                    const uploads = mount.uploads;
-                    const status = uploads?.state === 'unknown' || !uploads
-                        ? 'Uploads unknown (RC unavailable)'
-                        : uploads.state === 'clear' ? 'Uploads: none reported; open/new writes still possible'
-                            : `Uploads: ${uploads.queued} queued · ${uploads.uploading} uploading · ${uploads.failed} failed`;
-                    details = [details, this._waitMount === mount.id ? `Waiting · ${status}` : status];
+                    details = [details, this._liveLine(`mount:${mount.id}:uploads`,
+                        this._mountUploadsLine(mount))];
                 }
-                const controls = mount.mounted
-                    ? [
-                        {icon: 'folder-open-symbolic', name: `Open ${mount.label} in Files`,
-                            activate: () => this._action('open', mount.id)},
-                        {label: this._waitMount === mount.id
-                            ? this._clearSamples >= 2 ? 'Unmount now' : 'Waiting…' : 'Unmount',
-                        enabled: this._waitMount !== mount.id || this._clearSamples >= 2,
-                        activate: () => this._waitMount === mount.id
-                            ? this._action('unmount', mount.id) : this._waitForUnmount(mount.id)},
-                        ...(this._waitMount === mount.id
-                            ? [{label: 'Cancel', activate: () => {
-                                this._waitMount = null;
-                                this._message = 'Unmount request cancelled; mount still running.';
-                                this._draw();
-                            }}] : []),
-                    ]
-                    : [{label: mount.status === 'Starting' ? 'Starting…' : 'Mount',
-                        kind: 'primary',
+                const controls = [
+                    {label: mount.status === 'Starting' ? 'Starting…' : 'Mount', kind: 'primary',
+                        actionKey: 'mount', visible: !mount.mounted,
                         enabled: mount.status !== 'Starting',
-                        activate: () => this._action('mount', mount.id)}];
+                        activate: () => this._action('mount', mount.id)},
+                    {icon: 'folder-open-symbolic', name: `Open ${mount.label} in Files`,
+                        actionKey: 'open', visible: mount.mounted,
+                        activate: () => this._action('open', mount.id)},
+                    {label: this._waitMount === mount.id
+                        ? this._clearSamples >= 2 ? 'Unmount now' : 'Waiting…' : 'Unmount',
+                    enabled: this._waitMount !== mount.id || this._clearSamples >= 2,
+                    actionKey: 'unmount', visible: mount.mounted,
+                    activate: () => this._waitMount === mount.id
+                        ? this._action('unmount', mount.id) : this._waitForUnmount(mount.id)},
+                    ...(this._waitMount === mount.id
+                        ? [{label: 'Cancel', activate: () => {
+                            this._waitMount = null;
+                            this._message = 'Unmount request cancelled; mount still running.';
+                            this._draw();
+                        }}] : []),
+                ];
                 this._row(mount.label, details, controls, scrollList, `mount:${mount.id}`);
             }
         } else {
@@ -475,12 +821,11 @@ class Indicator extends PanelMenu.Button {
                         details.push(task.status === 'Starting' ? 'Starting transfer…'
                             : `Copy/sync destination${index || ' ?'}`);
                         if (task.status !== 'Starting')
-                            details.push(...transferProgress(task.stats));
+                            details.push(...transferProgress(task.stats).map((text, line) =>
+                                this._liveLine(`task:${task.id}:${line}`, text)));
                         const stopping = this._pending?.action === 'stop' && this._pending.id === task.id;
                         if (stopping)
                             details[0] = 'Stop this transfer? Incomplete files may remain.';
-                        controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
-                            activate: () => this._confirm('stop', task.id)});
                     } else {
                         const running = this._pending?.action === 'run' && this._pending.id === task.id;
                         const reversed = this._pending?.action === 'reverse' && this._pending.id === task.id;
@@ -493,17 +838,25 @@ class Indicator extends PanelMenu.Button {
                                 details.push(reversed ? 'Reverse swaps source and destination for this run.'
                                     : 'Confirm this manual copy.');
                         }
-                        controls.push({label: running ? `Confirm ${task.action.toUpperCase()}` : 'Run', kind: 'primary',
-                            activate: () => this._confirm('run', task.id)});
-                        controls.push(reversed
-                            ? {label: task.action === 'sync' ? 'Confirm Reverse Sync' : 'Confirm Reverse',
-                                kind: task.action === 'sync' ? 'danger' : undefined,
-                                activate: () => this._confirm('reverse', task.id)}
-                            : {label: 'Reverse', enabled: task.destinations === 1,
-                                name: task.destinations === 1 ? 'Reverse source and destination'
-                                    : 'Reverse requires a single destination',
-                                activate: () => this._confirm('reverse', task.id)});
                     }
+                    const running = task.running;
+                    const stopping = this._pending?.action === 'stop' && this._pending.id === task.id;
+                    const runPending = this._pending?.action === 'run' && this._pending.id === task.id;
+                    const reversePending = this._pending?.action === 'reverse' && this._pending.id === task.id;
+                    controls.push({label: stopping ? 'Confirm Stop' : task.status === 'Starting' ? 'Starting…' : 'Stop',
+                        kind: 'danger', actionKey: 'stop', visible: running,
+                        activate: () => this._confirm('stop', task.id)});
+                    controls.push({label: runPending ? `Confirm ${task.action.toUpperCase()}` : 'Run',
+                        kind: 'primary', actionKey: 'run', visible: !running,
+                        activate: () => this._confirm('run', task.id)});
+                    controls.push({label: reversePending
+                        ? task.action === 'sync' ? 'Confirm Reverse Sync' : 'Confirm Reverse' : 'Reverse',
+                        kind: reversePending && task.action === 'sync' ? 'danger' : undefined,
+                        enabled: task.destinations === 1,
+                        name: task.destinations === 1 ? 'Reverse source and destination'
+                            : 'Reverse requires a single destination',
+                        actionKey: 'reverse', visible: !running,
+                        activate: () => this._confirm('reverse', task.id)});
                     if (!task.running && task.status === 'Failed' && !history.length)
                         details.push(task.exitCode !== null && task.exitCode !== undefined
                             ? `Copy/sync failed at ${task.destination || '?'}/${task.total || task.destinations} (exit ${task.exitCode})${task.log ? ' · Log available' : ''}`
@@ -534,12 +887,11 @@ class Indicator extends PanelMenu.Button {
                     if (item.running) {
                         details.push(item.status === 'Starting' ? 'Starting Bisync…' : 'Bisync running');
                         if (item.status !== 'Starting')
-                            details.push(...transferProgress(item.stats));
+                            details.push(...transferProgress(item.stats).map((text, line) =>
+                                this._liveLine(`bisync:${item.id}:${line}`, text)));
                         const stopping = this._pending?.action === 'stop-bisync' && this._pending.id === item.id;
                         if (stopping)
                             details.push('Confirm stopping; Bisync will receive a graceful interrupt.');
-                        controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
-                            activate: () => this._confirm('stop-bisync', item.id)});
                     } else {
                         const running = this._pending?.action === 'run-bisync' && this._pending.id === item.id;
                         const resync = this._pending?.action === 'resync-bisync' && this._pending.id === item.id;
@@ -547,12 +899,20 @@ class Indicator extends PanelMenu.Button {
                             details.push('Bisync needs a saved baseline and propagates changes and deletions both ways. Use Resync for first setup. Confirm to proceed.');
                         if (resync)
                             details.push(`Resync resets the baseline and may restore deleted files; ${item.resyncMode} is preferred for conflicts. Review both folders before confirming.`);
-                        controls.push({label: running ? 'Confirm Run' : 'Run', kind: 'primary',
-                            activate: () => this._confirm('run-bisync', item.id)});
-                        controls.push({label: resync ? 'Confirm Resync' : 'Resync',
-                            kind: resync ? 'danger' : undefined,
-                            activate: () => this._confirm('resync-bisync', item.id)});
                     }
+                    const runPending = this._pending?.action === 'run-bisync' && this._pending.id === item.id;
+                    const resyncPending = this._pending?.action === 'resync-bisync' && this._pending.id === item.id;
+                    const stopping = this._pending?.action === 'stop-bisync' && this._pending.id === item.id;
+                    controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
+                        actionKey: 'stop-bisync', visible: item.running,
+                        activate: () => this._confirm('stop-bisync', item.id)});
+                    controls.push({label: runPending ? 'Confirm Run' : 'Run', kind: 'primary',
+                        actionKey: 'run-bisync', visible: !item.running,
+                        activate: () => this._confirm('run-bisync', item.id)});
+                    controls.push({label: resyncPending ? 'Confirm Resync' : 'Resync',
+                        kind: resyncPending ? 'danger' : undefined,
+                        actionKey: 'resync-bisync', visible: !item.running,
+                        activate: () => this._confirm('resync-bisync', item.id)});
                     if (!item.running && item.status === 'Failed') {
                         if (item.exitCode === 7) {
                             details.push('Bisync aborted critically; inspect its log and review both folders before resyncing.');
@@ -593,15 +953,20 @@ class Indicator extends PanelMenu.Button {
                     const stopping = this._pending?.action === 'stop-pipeline' && this._pending.id === pipeline.id;
                     if (stopping)
                         details.push('Confirm stopping the pipeline and its current task.');
-                    controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
-                        activate: () => this._confirm('stop-pipeline', pipeline.id)});
                 } else {
                     const running = this._pending?.action === 'run-pipeline' && this._pending.id === pipeline.id;
                     if (running)
                         details.push('This runs the listed tasks in order and stops on the first failure. Sync can delete destination-only files; Bisync changes propagate both ways. Confirm to proceed.');
-                    controls.push({label: running ? 'Confirm Run' : 'Run', kind: 'primary',
-                        activate: () => this._confirm('run-pipeline', pipeline.id)});
                 }
+                const running = pipeline.running;
+                const runPending = this._pending?.action === 'run-pipeline' && this._pending.id === pipeline.id;
+                const stopping = this._pending?.action === 'stop-pipeline' && this._pending.id === pipeline.id;
+                controls.push({label: stopping ? 'Confirm Stop' : 'Stop', kind: 'danger',
+                    actionKey: 'stop-pipeline', visible: running,
+                    activate: () => this._confirm('stop-pipeline', pipeline.id)});
+                controls.push({label: runPending ? 'Confirm Run' : 'Run', kind: 'primary',
+                    actionKey: 'run-pipeline', visible: !running,
+                    activate: () => this._confirm('run-pipeline', pipeline.id)});
                 const history = pipeline.history || [];
                 if (history.length)
                     details.push(recentRun(history[0], 'Last').summary);

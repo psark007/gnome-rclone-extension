@@ -106,6 +106,7 @@ class PopupItem extends Actor {
 class Menu {
     constructor() {
         this.items = [];
+        this.closeCount = 0;
         this.actor = {width: 0, set_width(width) { this.width = width; }};
     }
 
@@ -116,6 +117,8 @@ class Menu {
     addMenuItem(item) {
         this.items.push(item);
     }
+
+    close() { this.closeCount++; }
 }
 
 const source = fs.readFileSync(path.join(__dirname, '../rclone-manager@psark007.github.io/extension.js'), 'utf8')
@@ -226,6 +229,127 @@ test('switching tabs clears an unconfirmed task action', () => {
     assert.equal(item._pending, null);
 });
 
+test('task confirmation updates its row in place instead of rebuilding the popup', () => {
+    const item = indicator();
+    item._tab = 'tasks';
+    item._draw();
+    const menuItems = item.menu.items;
+    const taskRow = contentRows(item)[0];
+    const runButton = item._actionRows.get('task:t1').buttons
+        .find(({control}) => control.actionKey === 'run').button;
+
+    runButton.click();
+
+    assert.equal(item.menu.items, menuItems);
+    assert.equal(contentRows(item)[0], taskRow);
+    assert.equal(runButton.label, 'Confirm COPY');
+    assert.equal(item._actionRows.get('task:t1').confirmationLabel.visible, true);
+    assert.match(item._actionRows.get('task:t1').confirmationLabel.text, /manual copy/);
+});
+
+test('starting a task or mount leaves the popup open and its rows intact', async () => {
+    const originalBackend = context.backend;
+    context.backend = async (_path, _flag, _configDir, action) => {
+        if (action !== 'snapshot')
+            return {message: 'Started'};
+        return {
+            mounts: [{id: 'm1', label: 'Example mount', mounted: true, status: 'Mounted',
+                stats: {speed: 0, bytes: 0, errors: 0}, uploads: {state: 'clear'}}],
+            tasks: [{id: 't1', name: 'Example task', action: 'copy', direction: 'upload',
+                status: 'Running', running: true, destinations: 1,
+                stats: {bytes: 0, totalBytes: 100, speed: 1, errors: 0}}],
+            bisyncs: [], pipelines: [], activeTaskUnits: [],
+        };
+    };
+    try {
+        for (const [action, tab, id] of [['run', 'tasks', 't1'], ['mount', 'mounts', 'm1']]) {
+            const item = indicator();
+            item._tab = tab;
+            item._menuOpen = true;
+            item._settings = {get_string: () => '/tmp/config'};
+            item._updateIndicator = () => {};
+            if (action === 'mount') {
+                item._data.mounts[0].mounted = false;
+                item._data.mounts[0].status = 'Off';
+            }
+            item._draw();
+            const menuItems = item.menu.items;
+            const row = contentRows(item)[0];
+
+            await item._action(action, id);
+
+            assert.equal(item.menu.closeCount, 0);
+            assert.equal(item.menu.items, menuItems);
+            assert.equal(contentRows(item)[0], row);
+            const rowState = item._actionRows.get(`${tab === 'tasks' ? 'task' : 'mount'}:${id}`);
+            if (action === 'run') {
+                assert.match(rowState.titleLabel.text, /Running/);
+                assert.equal(rowState.runtimeLabels[1].visible, true);
+                assert.match(rowState.runtimeLabels[1].text, /0%/);
+                assert.equal(rowState.buttons.find(({control}) => control.actionKey === 'run').button.visible, false);
+                const stop = rowState.buttons.find(({control}) => control.actionKey === 'stop').button;
+                assert.equal(stop.visible, true);
+                assert.equal(stop.reactive, true);
+            } else {
+                assert.match(rowState.titleLabel.text, /Mounted/);
+                assert.equal(rowState.buttons.find(({control}) => control.actionKey === 'mount').button.visible, false);
+                assert.equal(rowState.buttons.find(({control}) => control.actionKey === 'unmount').button.visible, true);
+            }
+        }
+    } finally {
+        context.backend = originalBackend;
+    }
+});
+
+test('pipeline snapshots refresh the active child task and current step in place', async () => {
+    const originalBackend = context.backend;
+    context.backend = async () => ({
+        mounts: [],
+        tasks: [{id: 't1', name: 'First step', action: 'copy', direction: 'upload',
+            status: 'Completed', running: false, destinations: 1,
+            history: [{status: 'Completed', finishedAt: '2026-12-09T10:00:00Z'}]},
+        {id: 't2', name: 'Next step', action: 'sync', direction: 'upload',
+            status: 'Running', running: true, destination: 1, total: 1, destinations: 1,
+            stats: {bytes: 50, totalBytes: 100, speed: 10, errors: 0}}],
+        bisyncs: [], activeTaskUnits: ['gnome-rclone-task-t2.service'],
+        pipelines: [{id: 'p1', name: 'Weekly set', steps: [], running: true, status: 'Running',
+            step: 2, total: 3, currentStepName: 'Next step'}],
+    });
+    try {
+        const item = indicator();
+        item._tab = 'tasks';
+        item._menuOpen = true;
+        item._deferRedrawUntilClose = true;
+        item._actionInFlight = {action: 'run-pipeline', id: 'p1', message: 'Started'};
+        item._settings = {get_string: () => '/tmp/config'};
+        item._updateIndicator = () => {};
+        item._data.tasks = [
+            {id: 't1', name: 'First step', action: 'copy', direction: 'upload',
+                status: 'Running', running: true, destinations: 1},
+            {id: 't2', name: 'Next step', action: 'sync', direction: 'upload',
+                status: 'Ready', running: false, destinations: 1},
+        ];
+        item._data.pipelines = [{id: 'p1', name: 'Weekly set', steps: [], running: false,
+            status: 'Ready', step: 0, total: 3}];
+        item._draw();
+        const rows = contentRows(item);
+        const taskRow = rows.find(row => row.children[0].children[0].text.includes('First step'));
+        const pipelineRow = item._actionRows.get('pipeline:p1').row;
+
+        await item._refresh();
+
+        assert.equal(contentRows(item).find(row => row === taskRow), taskRow);
+        assert.equal(item._actionRows.get('pipeline:p1').row, pipelineRow);
+        assert.match(item._actionRows.get('task:t2').titleLabel.text, /Running/);
+        assert.equal(item._actionRows.get('task:t2').buttons
+            .find(({control}) => control.actionKey === 'stop').button.visible, true);
+        assert.equal(item._actionRows.get('task:t2').runtimeLabels[1].visible, true);
+        assert.match(item._actionRows.get('pipeline:p1').runtimeLabels[0].text, /2\/3 · Next step/);
+    } finally {
+        context.backend = originalBackend;
+    }
+});
+
 test('long task labels ellipsize without changing the menu width', () => {
     const item = indicator();
     item._data.tasks[0].name = 'Long task '.repeat(60);
@@ -267,7 +391,7 @@ test('a running task does not disable controls for another task', () => {
         status: 'Running', destinations: 1, running: true});
     item._draw();
     const taskRow = contentRows(item)[1];
-    const buttons = taskRow.children.slice(1);
+    const buttons = taskRow.children.slice(1).filter(button => button.visible !== false);
     assert.deepEqual(buttons.map(button => button.label), ['Run', 'Reverse']);
     assert.ok(buttons.every(button => button.reactive && button.signals.clicked));
     assert.ok(!labels(item).some(label => label.includes('new runs are blocked')));
@@ -280,20 +404,23 @@ test('waiting to unmount is cancellable without invoking the backend', () => {
     item._refresh = () => {};
     item._action = () => { calls++; };
     item._draw();
-    contentRows(item)[0].children[2].signals.clicked(); // Unmount arms a wait, not a detach
+    item._actionRows.get('mount:m1').buttons
+        .find(({control}) => control.actionKey === 'unmount').button.click(); // Arms a wait, not a detach
     assert.equal(item._waitMount, 'm1');
     assert.equal(calls, 0);
-    const buttons = contentRows(item)[0].children.slice(1);
-    assert.equal(buttons[1].reactive, false);
-    assert.equal(buttons[2].label, 'Cancel');
-    buttons[2].signals.clicked();
+    const mountButtons = item._actionRows.get('mount:m1').buttons;
+    assert.equal(mountButtons.find(({control}) => control.actionKey === 'unmount').button.reactive, false);
+    const cancel = contentRows(item)[0].children.slice(1).find(button => button.label === 'Cancel');
+    assert.ok(cancel);
+    cancel.click();
     assert.equal(item._waitMount, null);
     assert.equal(calls, 0);
     item._waitForUnmount('m1');
     item._data.mounts[0].uploads = {state: 'clear', queued: 0, uploading: 0, failed: 0};
     item._clearSamples = 2;
     item._draw();
-    contentRows(item)[0].children[2].signals.clicked();
+    item._actionRows.get('mount:m1').buttons
+        .find(({control}) => control.actionKey === 'unmount').button.click();
     assert.equal(calls, 1);
 });
 
@@ -317,12 +444,12 @@ test('task rows show recent results and dates without widening the menu', () => 
     ];
     item._draw();
     const row = contentRows(item)[0];
-    const lines = row.children[0].children.map(label => label.text);
+    const lines = row.children[0].children.filter(label => label.visible !== false).map(label => label.text);
     assert.equal(lines.length, 5);
     assert.equal(lines[1], 'Upload');
     assert.match(lines[2], /Last: Succeeded/);
     assert.ok(lines[2].includes(new Date('2026-10-02T10:04:00Z').toLocaleString(undefined,
-        {year: '2-digit', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit'})));
+        {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'})));
     assert.match(lines[3], /4m · reverse · 2\/2 destinations/);
     assert.match(lines[4], /Before: Failed \(exit 7\)/);
     assert.equal(item.menu.actor.width, 480);
@@ -331,12 +458,15 @@ test('task rows show recent results and dates without widening the menu', () => 
     item._data.tasks[0].destination = 1;
     item._data.tasks[0].total = 2;
     item._draw();
-    const runningLines = contentRows(item)[0].children[0].children.map(label => label.text);
-    assert.equal(runningLines.length, 5);
+    const runningLines = contentRows(item)[0].children[0].children
+        .filter(label => label.visible !== false).map(label => label.text);
+    assert.equal(runningLines.length, 7);
     assert.equal(runningLines[1], 'Upload');
     assert.match(runningLines[2], /destination 1\/2/);
-    assert.match(runningLines[3], /Last: Succeeded/);
-    assert.match(runningLines[4], /Before: Failed/);
+    assert.equal(runningLines[3], 'Progress unavailable');
+    assert.equal(runningLines[4], 'Speed unavailable · check log');
+    assert.match(runningLines[5], /Last: Succeeded/);
+    assert.match(runningLines[6], /Before: Failed/);
 });
 
 test('new tasks show Never run instead of an invented result', () => {
@@ -389,6 +519,27 @@ test('scroll position survives refresh redraws and is remembered per tab', () =>
     assert.equal(item._contentScrollView.vadjustment.value, 230);
 });
 
+test('live transfer progress updates in place without rebuilding the task row', () => {
+    const item = indicator();
+    item._tab = 'tasks';
+    item._data.tasks[0].running = true;
+    item._data.tasks[0].status = 'Running';
+    item._data.tasks[0].stats = {bytes: 1024, totalBytes: 4096, speed: 512, errors: 0, eta: 20};
+    item._draw();
+    const row = contentRows(item)[0];
+    const signature = item._currentRenderSignature();
+
+    item._data.tasks[0].stats = {bytes: 2048, totalBytes: 4096, speed: 1024, errors: 0, eta: 10};
+    assert.equal(item._currentRenderSignature(), signature);
+    item._updateLiveStats();
+
+    assert.equal(contentRows(item)[0], row);
+    const lines = row.children[0].children.filter(label => label.visible !== false).map(label => label.text);
+    assert.match(lines[3], /50%/);
+    assert.match(lines[4], /Speed 1.0 KiB\/s/);
+    assert.match(lines[4], /ETA 10s/);
+});
+
 test('polling speeds up while the popup is open and refreshes on open', () => {
     const item = indicator();
     item._draw();
@@ -418,7 +569,8 @@ test('task and mount redraws create fresh actors instead of touching destroyed r
     const taskRow = contentRows(item)[0];
     assert.notEqual(taskRow, oldTaskRow);
     assert.match(taskRow.children[0].children[0].text, /Running/);
-    assert.equal(taskRow.children.at(-1).label, 'Stop');
+    assert.equal(item._actionRows.get('task:t1').buttons
+        .find(({control}) => control.actionKey === 'stop').button.visible, true);
     assert.match(oldTaskRow.children[0].children[0].text, /Ready/);
     assert.equal(item._contentScrollView.vadjustment.value, 120);
 
@@ -429,7 +581,8 @@ test('task and mount redraws create fresh actors instead of touching destroyed r
     item._draw();
     const mountRow = contentRows(item)[0];
     assert.notEqual(mountRow, oldMountRow);
-    assert.equal(mountRow.children.at(-1).label, 'Mount');
+    assert.equal(item._actionRows.get('mount:m1').buttons
+        .find(({control}) => control.actionKey === 'mount').button.visible, true);
     assert.match(oldMountRow.children[0].children[0].text, /Example mount/);
 });
 
